@@ -40,8 +40,14 @@ rustix = { version = "1.1.6", features = ["fs"], optional = true }
 fjall = "3.1.13"
 tempfile = "3.27.0"
 
-# Tests would spend most of their time in an unoptimized SQLite.
+# Tests would spend most of their time in an unoptimized SQLite and in merges of Fjall.
 [profile.dev.package.libsqlite3-sys]
+opt-level = 3
+
+[profile.dev.package.lsm-tree]
+opt-level = 3
+
+[profile.dev.package.xxhash-rust]
 opt-level = 3
 
 [[test]]

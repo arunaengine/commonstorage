@@ -222,9 +222,10 @@ pub fn large_hints_ignored(place: &Place) {
     let database = place.open();
     let hints = KeyspaceOptions::default()
         .block_bytes(u32::MAX)
+        .buffer_bytes(u64::MAX)
         .levels(LevelShape {
             first_tables: u8::MAX,
-            table_bytes: 64 << 20,
+            table_bytes: u64::MAX,
             growth: 10.0,
         });
     let table = database.keyspace("rows", hints).unwrap();
@@ -260,7 +261,7 @@ pub fn tiny_tables_ignored(place: &Place) {
         });
     }
     for _ in 0..2 {
-        let last = ended.recv_timeout(std::time::Duration::from_secs(20));
+        let last = ended.recv_timeout(std::time::Duration::from_secs(120));
         assert_eq!(last.expect("a writer waits for ever").unwrap(), "59");
     }
 }

@@ -39,10 +39,9 @@ const FIRST_TABLES: u8 = 16;
 /// The least number of Fjall's threads. One that puts work into their full queue waits for the
 /// others to empty it, and if all of them do, no write ends any more.
 const WORKER_THREADS: usize = 4;
-/// Fjall's own size of a memtable, and the least target size of a table. Fjall merges nothing
-/// into tables of more than 50 times that size, which one memtable must stay well below.
-const BUFFER_BYTES: u64 = 64 << 20;
-const TABLE_BYTES: u64 = 1 << 20;
+/// The least and the largest target size of a table. Fjall flushes into tables of up to 64 MiB, and
+/// it merges nothing into more than 50 times the target size at once, so that must hold several.
+const TABLE_BYTES: [u64; 2] = [8 << 20, 1 << 40];
 /// Sealed memtables and runs in the first level from which a commit waits. Fjall waits from 4 and
 /// 30, and while a commit is written two more memtables and four more runs can come.
 const SEALED_MEMTABLES: usize = 2;
@@ -605,11 +604,10 @@ fn create_options(options: &KeyspaceOptions) -> KeyspaceCreateOptions {
         created = created.data_block_size_policy(BlockSizePolicy::all(bytes));
     }
     if let Some(shape) = options.levels {
-        let buffer = options.buffer_bytes.unwrap_or(BUFFER_BYTES);
-        let least = (buffer / 8).max(TABLE_BYTES);
+        let [least, largest] = TABLE_BYTES;
         let strategy = Leveled::default()
             .with_l0_threshold(shape.first_tables.clamp(1, FIRST_TABLES))
-            .with_table_target_size(shape.table_bytes.max(least))
+            .with_table_target_size(shape.table_bytes.clamp(least, largest))
             .with_level_ratio_policy(vec![shape.growth]);
         created = created.compaction_strategy(Arc::new(strategy));
     }
@@ -673,7 +671,8 @@ mod tests {
     use crate::engine::{AnyKeyspace, Engine, Writer};
     use crate::fjall::{FLUSH_POLL, Fjall, FjallTable, PAUSE, PINNED_BYTES};
     use crate::{
-        Database, DatabaseKind, Durability, Keyspace, KeyspaceOptions, OpenOptions, Readable,
+        Compression, Database, DatabaseKind, Durability, Keyspace, KeyspaceOptions, LevelShape,
+        OpenOptions, Readable,
     };
 
     fn open(folder: &Path) -> (Database, Keyspace) {
@@ -936,6 +935,45 @@ mod tests {
             "{} of {full}",
             table.disk_bytes()
         );
+    }
+
+    /// Large commits become large tables, and those must not stop the merging for good.
+    #[test]
+    fn large_tables_merge() {
+        use fjall::AbstractTree;
+
+        let folder = tempfile::tempdir().unwrap();
+        let (database, _table) = open(folder.path());
+        let shape = LevelShape {
+            first_tables: 1,
+            table_bytes: 1,
+            growth: 2.0,
+        };
+        let options = KeyspaceOptions::default().buffer_bytes(8 << 20);
+        let options = options.compression(Compression::Never).levels(shape);
+        let table = database.keyspace("large", options).unwrap();
+        let (ended_tx, ended) = mpsc::channel();
+        std::thread::spawn(move || {
+            let rows = &adapter(&database, &table).rows;
+            for _ in 0..2 {
+                let mut batch = database.batch();
+                for number in 0..60 {
+                    batch.insert(&table, [b'k', number], vec![7; 1 << 20]);
+                }
+                batch.commit().unwrap();
+                table.flush().unwrap();
+                // The next one shall find it in a lower level.
+                while rows.tree.l0_run_count() > 0 {
+                    std::thread::sleep(FLUSH_POLL);
+                }
+            }
+            for _ in 0..60 {
+                table.insert([b'k', 7], "row").unwrap();
+                table.flush().unwrap();
+            }
+            ended_tx.send(()).unwrap();
+        });
+        (ended.recv_timeout(Duration::from_secs(120))).expect("a commit waits for ever");
     }
 
     /// Three flushes that hang leave a thread for the work of another keyspace.
