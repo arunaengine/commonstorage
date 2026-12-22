@@ -128,9 +128,7 @@ impl Fjall {
     /// itself waits for that within a commit, and forever once the thread that flushes has failed.
     fn make_room(&self, tables: &[FjallTable]) -> Result<()> {
         for table in tables {
-            while table.rows.sealed_memtable_count() >= SEALED_MEMTABLES
-                || table.rows.tree.l0_run_count() >= FIRST_RUNS
-            {
+            while !table.has_room() {
                 self.persist(Durability::Buffer)?;
                 std::thread::sleep(FLUSH_POLL);
             }
@@ -278,7 +276,11 @@ impl Applier for Fjall {
         &self.0.log
     }
 
-    fn prepare(&self, writes: &Writes<FjallTable>) -> Result<()> {
+    fn has_room(&self, writes: &Writes<FjallTable>) -> bool {
+        writes.tables.iter().all(FjallTable::has_room)
+    }
+
+    fn wait_room(&self, writes: &Writes<FjallTable>) -> Result<()> {
         self.make_room(&writes.tables)
     }
 
@@ -301,10 +303,6 @@ impl Applier for Fjall {
     }
 
     fn apply(&self, commits: &mut [Writes<FjallTable>], durability: Durability) -> Result<u64> {
-        for writes in commits.iter() {
-            // Others may have filled the room since this commit began to wait for its turn.
-            self.make_room(&writes.tables)?;
-        }
         let rows = commits.iter().map(|writes| writes.rows.len()).sum();
         let count = commits.len() as u64;
         let mut batch = OwnedWriteBatch::with_capacity(self.inner().clone(), rows)
@@ -336,6 +334,13 @@ impl Applier for Fjall {
 pub(crate) struct FjallTable {
     rows: fjall::Keyspace,
     database: Fjall,
+}
+
+impl FjallTable {
+    fn has_room(&self) -> bool {
+        self.rows.sealed_memtable_count() < SEALED_MEMTABLES
+            && self.rows.tree.l0_run_count() < FIRST_RUNS
+    }
 }
 
 impl Table for FjallTable {

@@ -28,8 +28,13 @@ pub(crate) trait Applier: Engine {
     /// Brings writes into the order that suits the database, before their commit waits.
     fn arrange(_writes: &mut Writes<Self::Keyspace>) {}
 
-    /// Waits until the database can take the writes. Others can commit meanwhile.
-    fn prepare(&self, _writes: &Writes<Self::Keyspace>) -> Result<()> {
+    /// Whether the database can take the writes now without waiting for its own upkeep.
+    fn has_room(&self, _writes: &Writes<Self::Keyspace>) -> bool {
+        true
+    }
+
+    /// Waits until it can, or fails if it never will.
+    fn wait_room(&self, _writes: &Writes<Self::Keyspace>) -> Result<()> {
         Ok(())
     }
 
@@ -327,12 +332,17 @@ impl<T: Table> CommitLog<T> {
         mut commit: Commit<T>,
     ) -> Result<()> {
         E::arrange(&mut commit.writes);
-        owner.note_refusal(engine.prepare(&commit.writes))?;
-        if let Some(_lead) = self.group.try_lead() {
-            self.check(commit.reads)?;
-            let writes = std::slice::from_mut(&mut commit.writes);
-            return self.apply_joined(engine, owner, writes, commit.durability);
+        while let Some(lead) = self.group.try_lead() {
+            if engine.has_room(&commit.writes) {
+                self.check(commit.reads)?;
+                let writes = std::slice::from_mut(&mut commit.writes);
+                return self.apply_joined(engine, owner, writes, commit.durability);
+            }
+            // Others may have room, so they get the turn meanwhile.
+            drop(lead);
+            owner.note_refusal(engine.wait_room(&commit.writes))?;
         }
+        owner.note_refusal(engine.wait_room(&commit.writes))?;
         let durable = commit.durability > Durability::Buffer;
         let bytes = commit.writes.bytes;
         let member = Member::new(commit, durable, bytes);
@@ -371,7 +381,14 @@ impl<T: Table> CommitLog<T> {
         let mut rest = writes.as_mut_slice();
         while !rest.is_empty() {
             let (joined, later) = rest.split_at_mut(engine.joint(rest).max(1));
-            let outcome = self.apply_joined(engine, owner, joined, durability);
+            // There was room when each began to wait, and it is seldom gone.
+            let room = joined
+                .iter()
+                .try_for_each(|writes| engine.wait_room(writes));
+            let outcome = owner.note_refusal(room).and_then(|()| {
+                let writes = &mut *joined;
+                self.apply_joined(engine, owner, writes, durability)
+            });
             // One of them may be too large for the disk, and the others are not.
             let again = joined.len() > 1
                 && matches!(&outcome, Err(error)
