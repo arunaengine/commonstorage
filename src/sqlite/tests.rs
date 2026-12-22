@@ -61,10 +61,20 @@ fn table(adapter: &Sqlite) -> SqliteTable {
 }
 
 fn put(adapter: &Sqlite, table: &SqliteTable, key: u32, value: Vec<u8>) -> Result<()> {
+    put_with(adapter, table, key, value, Durability::Buffer)
+}
+
+fn put_with(
+    adapter: &Sqlite,
+    table: &SqliteTable,
+    key: u32,
+    value: Vec<u8>,
+    durability: Durability,
+) -> Result<()> {
     let mut batch = adapter.batch()?;
     batch.write(table, key.to_be_bytes().into(), Some(value.into()));
     let writes = &mut [batch.into_writes()];
-    adapter.apply(writes, Durability::Buffer).map(drop)
+    adapter.apply(writes, durability).map(drop)
 }
 
 /// Stored files must stay readable, so none of this may change without a new layout number.
@@ -351,11 +361,24 @@ fn waiting_commits_numbered() {
     settle();
     assert!(put(100_000), "a long commit");
     assert!(!put(1));
+    put_with(&adapter, &table, 1, vec![1], Durability::SyncData).unwrap();
+    assert!(stored(), "a commit that waits for the disk");
+    assert!(!put(1));
     adapter.trim_journal().unwrap();
     assert!(put(1), "the first commit after a copy");
     settle();
     table.clear().unwrap();
     assert!(stored(), "a clear can be long");
+    assert!(!put(1));
+    let last = adapter.sequence().unwrap();
+    drop((table, adapter));
+    let stored = "SELECT sequence FROM database";
+    let stored = place.plain().query_row(stored, [], |row| row.get(0));
+    assert_eq!(
+        stored,
+        Ok(last as i64),
+        "a closed file has the number itself"
+    );
 }
 
 /// Nobody has to ask for the space of a cleared keyspace, and older snapshots keep its rows.
