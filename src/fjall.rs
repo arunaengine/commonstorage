@@ -157,7 +157,7 @@ impl Fjall {
             while !table.has_room() {
                 self.persist(Durability::Buffer)?;
                 if start.elapsed() >= STALLED {
-                    table.merge_first_level()?;
+                    table.merge_first_level(start.elapsed().as_secs())?;
                 }
                 std::thread::sleep(FLUSH_POLL);
             }
@@ -407,15 +407,15 @@ impl FjallTable {
     }
 
     /// Fjall leaves a full first level alone while a lower level is further above its size, also if
-    /// it can merge nothing there. Here no level below the next one counts, and that one hardly.
-    /// Does nothing while Fjall works on the two.
-    fn merge_first_level(&self) -> Result<()> {
+    /// it can merge nothing there. Here no level below the next one counts, and that one less with
+    /// each second. Does nothing while Fjall works on the two.
+    fn merge_first_level(&self, seconds: u64) -> Result<()> {
         if self.rows.tree.l0_run_count() < FIRST_RUNS {
             return Ok(());
         }
         let strategy = Leveled::default()
             .with_l0_threshold(1)
-            .with_table_target_size(256 << 20)
+            .with_table_target_size(seconds.clamp(1, 16) * (256 << 20))
             .with_level_ratio_policy(vec![1e6]);
         let tracker = &self.database.inner().supervisor.snapshot_tracker;
         let merged = (self.rows.tree).compact(Arc::new(strategy), tracker.get_seqno_safe_to_gc());
