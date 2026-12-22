@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use commonstorage::{Durability, OpenOptions};
+use commonstorage::{Durability, ErrorKind, OpenOptions};
 
 use crate::support::{Place, collect, files, rows, text};
 
@@ -69,6 +69,8 @@ pub fn sequence_can_start(place: &Place) {
     let table = rows(&database, "rows");
     table.insert("marker", "row").unwrap();
     table.clear().unwrap();
+    let refused = database.raise_sequence(u64::MAX).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Invalid);
     database.raise_sequence(START).unwrap();
     table.insert("key", "row").unwrap();
     assert!(database.sequence().unwrap() > START);

@@ -57,6 +57,40 @@ pub fn ranges_keep_bounds(place: &Place) {
     assert_eq!(read((Included("d"), Included("a"))), "");
 }
 
+/// A bound or key that is longer than any stored key parts the rows like any other.
+pub fn long_bounds_work(place: &Place) {
+    let database = place.open();
+    let table = rows(&database, "rows");
+    let bytes = vec![b'k'; 65_536];
+    let (longest, longer) = (&bytes[..65_535], &bytes[..]);
+    for key in [b"a", longest, b"z"] {
+        table.insert(key, "row").unwrap();
+    }
+    let snapshot = database.snapshot();
+    let transaction = database.transaction().unwrap();
+    assert_eq!(table.range::<&[u8], _>(..longer).count(), 2);
+    assert_eq!(table.range::<&[u8], _>(..=longer).count(), 2);
+    assert_eq!(table.range::<&[u8], _>(longer..).count(), 1);
+    assert_eq!(
+        snapshot.range::<&[u8], _>(&table, longest..longer).count(),
+        1
+    );
+    assert_eq!(
+        transaction
+            .range::<&[u8], _>(&table, longer..longer)
+            .count(),
+        0
+    );
+    assert_eq!(table.prefix(longer).count(), 0);
+    assert_eq!(table.get(longer).unwrap(), None);
+    assert_eq!(table.size_of(longer).unwrap(), None);
+    assert!(!table.contains_key(longer).unwrap());
+    assert_eq!(snapshot.get(&table, longer).unwrap(), None);
+    assert_eq!(snapshot.size_of(&table, longer).unwrap(), None);
+    assert!(!transaction.contains_key(&table, longer).unwrap());
+    assert_eq!(transaction.size_of(&table, longer).unwrap(), None);
+}
+
 pub fn prefix_ends_right(place: &Place) {
     let database = place.open();
     let table = rows(&database, "rows");

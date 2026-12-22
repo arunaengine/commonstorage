@@ -49,6 +49,7 @@ contract! {
     all: [
         order::keys_sort_bytewise,
         order::ranges_keep_bounds,
+        order::long_bounds_work,
         order::prefix_ends_right,
         order::both_ends_meet,
         order::matches_ordered_map,
@@ -60,6 +61,7 @@ contract! {
         keyspaces::clear_removes_rows,
         keyspaces::clear_spares_readers,
         keyspaces::clear_hides_rows,
+        keyspaces::upkeep_spares_rows,
         keyspaces::upkeep_changes_nothing,
         keyspaces::foreign_handles_fail,
         snapshots::snapshot_never_changes,
@@ -74,6 +76,7 @@ contract! {
         conflicts::point_read_conflicts,
         conflicts::absent_read_conflicts,
         conflicts::small_reads_conflict,
+        conflicts::first_transaction_conflicts,
         conflicts::range_read_conflicts,
         conflicts::unread_part_conflicts,
         conflicts::blind_writes_pass,
@@ -103,10 +106,13 @@ contract! {
         failures::reopen_accepts_writes,
         failures::failed_commit_survives,
         failures::missing_not_created,
+        failures::read_only_creates_nothing,
+        failures::refused_creates_nothing,
         failures::read_only_refuses,
         failures::folder_is_shared,
         failures::owns_all_files,
         failures::hints_never_fail,
+        failures::large_hints_ignored,
         failures::damage_is_reported,
     ]
 }
