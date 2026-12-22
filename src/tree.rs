@@ -31,12 +31,14 @@ impl TreeValue {
             return Err(BackupError::InvalidStructure("unexpected file"));
         }
         let path = root.join(relative);
-        if key.ends_with('/') {
-            std::fs::create_dir_all(path)?;
-            return Ok(Self::Folder);
-        }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
+        }
+        if key.ends_with('/') {
+            // It comes before its files, so one that exists has another name here, as `a` and `A`
+            // on a file system that takes them for one.
+            std::fs::create_dir(path)?;
+            return Ok(Self::Folder);
         }
         Ok(Self::File(File::create_new(path)?))
     }
@@ -209,6 +211,18 @@ mod tests {
                 .tree(&root.path().join("cut"), |_| true)
                 .is_err()
         );
+
+        // Two names that a file system takes for one meet like the same name twice.
+        let merged = backup(&[("folder/", ""), ("folder/", "")]);
+        let refused = files_reader(&merged).tree(&root.path().join("merged"), |_| true);
+        assert!(matches!(refused, Err(BackupError::Io(_))));
+        // A link in a used folder could lead out of it.
+        let used = root.path().join("used");
+        std::fs::create_dir_all(used.join("folder")).unwrap();
+        let entry = backup(&[("folder/file", "")]);
+        let refused = files_reader(&entry).tree(&used, |_| true);
+        assert!(matches!(refused, Err(BackupError::Io(_))));
+        assert!(!used.join("folder/file").exists());
 
         // Without an open keyspace there are no files to restore.
         let mut reader = BackupReader::new(&unknown[..]).unwrap();
