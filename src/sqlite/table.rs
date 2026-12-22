@@ -210,14 +210,20 @@ impl TableInfo {
 
     /// Applies the writes of one commit to this table, in the order of their keys.
     pub(crate) fn write(&self, connection: &Connection, rows: &[Write]) -> Result<()> {
-        let mut put = connection.prepare_cached(&self.put).map_err(named_error)?;
-        let mut remove = connection
-            .prepare_cached(&self.remove)
-            .map_err(named_error)?;
+        // Each is found once, and only if a row needs it.
+        let (mut put, mut remove) = (None, None);
         for Write { key, value, .. } in rows {
+            let (statement, sql) = match value {
+                Some(_) => (&mut put, &self.put),
+                None => (&mut remove, &self.remove),
+            };
+            let statement = match statement {
+                Some(statement) => statement,
+                None => statement.insert(connection.prepare_cached(sql).map_err(named_error)?),
+            };
             match value {
-                Some(value) => put.execute((&**key, &**value, checksum(key, value))),
-                None => remove.execute((&**key,)),
+                Some(value) => statement.execute((&**key, &**value, checksum(key, value))),
+                None => statement.execute((&**key,)),
             }
             .map_err(named_error)?;
         }
