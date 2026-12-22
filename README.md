@@ -37,8 +37,10 @@ The words below bind every adapter. A caller may rely on them and on nothing els
 - A folder stays open until the last `Database`, `Keyspace`, batch, transaction and range of it is dropped. A `Snapshot`
   may keep it open too.
 - A folder with the files of two databases is refused with `Mismatch`.
-- A database opened with `read_only` refuses every change with `Invalid`. Opening it may still finish what a crash left,
-  so its files can change while its rows do not.
+- In the folder of a Fjall database every name must be UTF-8, and every name that ends in `.jnl` belongs to Fjall.
+- A database opened with `read_only` refuses every change with `Invalid`. It is never created: a folder without a
+  database fails with `Missing`. Opening it may still finish what a crash left, so its files can change while its rows
+  do not.
 
 ## Reads
 
@@ -78,8 +80,9 @@ The words below bind every adapter. A caller may rely on them and on nothing els
 - A commit fails with `Conflict` if a key it read, or any key inside a range it asked for, was written by a commit
   that became visible after the transaction began. A range counts as a whole, also the part that was not read. Asking
   for a size or for an own write counts as a read.
-- A write without a read never conflicts; the later commit wins. Transactions are therefore serializable in the order
-  of their commits.
+- A write without a read never conflicts; the later commit wins. Transactions that write are therefore serializable in
+  the order of their commits. `clear` is outside of this: a transaction that began before may still commit what it
+  worked out from the removed rows, so a caller keeps both apart itself.
 - A transaction without writes always commits.
 - Batches count as writes in this check. A database opened with `transactions(false)` skips the bookkeeping and
   refuses to start a transaction.
@@ -123,6 +126,15 @@ The words below bind every adapter. A caller may rely on them and on nothing els
 - After a commit or sync with an unknown outcome the database refuses every later write with `Refused` until it is
   reopened. Reads go on. `Database::is_refused` tells it without a write. Upkeep that a
   caller asked for refuses nothing by itself when it fails.
+
+## Known faults of Fjall 3.1.13
+
+The adapter works around what it can. These cases remain:
+
+- A row that is written with `Buffer` while its keyspace is flushed can reach the disk before the log. After a power loss
+  in this moment a commit over several keyspaces may be there in part. Commits with `SyncData` or `SyncAll` are safe.
+- If the disk fails while a database is opened that was cleared shortly before it closed, the cleared rows can come back.
+- A database with more than 1,000 keyspaces can hang when it is opened.
 
 ## Hints
 

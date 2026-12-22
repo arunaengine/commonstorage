@@ -18,6 +18,8 @@ use crate::write::{WriteBatch, WriteTransaction};
 
 /// The longest keyspace name, in bytes.
 const NAME_BYTES: usize = 255;
+/// The highest sequence a copy may start with. Fjall uses only 63 bits.
+const LAST_START: u64 = 1 << 62;
 /// Number of the last database this process opened.
 static LAST_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -67,7 +69,7 @@ impl Database {
                 let message = format!("{} holds a {found} database", folder.display());
                 return Err(Error::new(ErrorKind::Mismatch, message));
             }
-            None if !options.create => {
+            None if !options.create || options.read_only => {
                 let message = format!("{} holds no database", folder.display());
                 return Err(Error::new(ErrorKind::Missing, message));
             }
@@ -141,8 +143,8 @@ impl Database {
             let message = "a keyspace name has 1 to 255 bytes";
             return Err(Error::new(ErrorKind::Invalid, message));
         }
-        if self.0.read_only && !self.keyspace_exists(name)? {
-            return Err(Error::read_only());
+        if (self.0.read_only || self.is_refused()) && !self.keyspace_exists(name)? {
+            self.0.check_refused()?;
         }
         let inner = map_engine!(
             AnyEngine => AnyKeyspace, &self.0.engine, engine => engine.open_keyspace(name, &options)
@@ -187,6 +189,10 @@ impl Database {
     /// Raises the sequence to at least `least`, so that a copy goes on where its source ended.
     /// Call it before the first copied row: only a row written later keeps it over a reopen.
     pub fn raise_sequence(&self, least: u64) -> Result<()> {
+        if least > LAST_START {
+            let message = format!("a sequence starts at {LAST_START} at most");
+            return Err(Error::new(ErrorKind::Invalid, message));
+        }
         self.0.apply(
             || each_engine!(AnyEngine, &self.0.engine, engine => engine.raise_sequence(least)),
         )
@@ -219,7 +225,8 @@ impl Database {
         self.0.refused.load(Ordering::Acquire)
     }
 
-    /// Bytes of all files, including the write log.
+    /// Bytes of the files with rows and of the write log, about what the database takes on disk.
+    /// Files that only an open snapshot still needs may be missing.
     pub fn disk_bytes(&self) -> Result<u64> {
         each_engine!(AnyEngine, &self.0.engine, engine => engine.disk_bytes())
     }
@@ -234,7 +241,8 @@ impl Database {
         each_engine!(AnyEngine, &self.0.engine, engine => engine.journal_files())
     }
 
-    /// Bytes of rows held in memory until they are written to their final place.
+    /// About how many bytes of rows are held in memory until they are written to their final
+    /// place. Rows removed by a clear may count until the next open.
     pub fn buffer_bytes(&self) -> u64 {
         each_engine!(AnyEngine, &self.0.engine, engine => engine.buffer_bytes())
     }
