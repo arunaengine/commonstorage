@@ -38,14 +38,17 @@ fn relative_targets_stay() {
         assert_eq!(value(&first).as_deref(), Some(&b"copied"[..]), "{kind}");
     }
 
-    let files = place.path().join("files");
-    std::fs::create_dir(&files).unwrap();
-    for name in ["a", "b"] {
-        std::fs::write(files.join(name), name).unwrap();
+    for (folder, name) in [(&first, "right"), (&second, "wrong")] {
+        let below = folder.join("files/below");
+        std::fs::create_dir_all(&below).unwrap();
+        std::fs::write(below.join(name), name).unwrap();
     }
+    std::fs::write(first.join("files/top"), "top").unwrap();
+    set_current_dir(&first).unwrap();
+    let leave = |_: &str| set_current_dir(&second).unwrap();
     let mut writer = BackupWriter::new(Vec::new(), 7).unwrap();
     writer.begin_keyspace("files").unwrap();
-    writer.tree(&files, |_| false, |_| ()).unwrap();
+    writer.tree("files".as_ref(), |_| false, leave).unwrap();
     writer.end_keyspace().unwrap();
     let (backup, _) = writer.finish().unwrap();
     let mut reader = BackupReader::new(backup.as_slice()).unwrap();
@@ -57,6 +60,7 @@ fn relative_targets_stay() {
     reader.tree("tree".as_ref(), accept).unwrap();
     let count = |folder: &std::path::Path| std::fs::read_dir(folder.join("tree")).unwrap().count();
     assert_eq!((count(&first), count(&second)), (2, 0));
+    assert!(first.join("tree/below/right").is_file());
     // The folder could not be removed on Windows while it is the working folder.
     set_current_dir(std::env::temp_dir()).unwrap();
 }

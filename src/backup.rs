@@ -303,7 +303,9 @@ impl<W: Write> BackupWriter<W> {
         skip: fn(&str) -> bool,
         hold: impl Fn(&str) -> G,
     ) -> Result<(), BackupError> {
-        self.subtree(dir, "", skip, Some(&hold))
+        // The process may change its folder while the files are read.
+        let dir = std::path::absolute(dir)?;
+        self.subtree(&dir, "", skip, Some(&hold))
     }
 
     fn subtree<G>(
