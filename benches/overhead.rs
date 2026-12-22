@@ -3,6 +3,7 @@
 //! equal databases. Words on the command line choose cases, `ROUNDS` sets the rounds, and
 //! `SIDE=crate` runs one side alone, so that its instructions can be counted.
 
+use std::cell::LazyCell;
 use std::hint::black_box;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -22,9 +23,11 @@ const BATCH_ROWS: u64 = 500;
 
 fn main() {
     let root = tempfile::tempdir().expect("a temporary folder");
-    let plain = Plain::open(&root.path().join("plain"));
-    let through = Through::open(DatabaseKind::Fjall, &root.path().join("through"));
-    let sqlite = Through::open(DatabaseKind::Sqlite, &root.path().join("sqlite"));
+    // Each is filled only when a chosen case needs it.
+    let folder = |name| root.path().join(name);
+    let plain = LazyCell::new(|| Plain::open(&folder("plain")));
+    let through = LazyCell::new(|| Through::open(DatabaseKind::Fjall, &folder("through")));
+    let sqlite = LazyCell::new(|| Through::open(DatabaseKind::Sqlite, &folder("sqlite")));
     println!(
         "{:<22} {:>12} {:>12} {:>8} {:>12} {:>8}",
         "work", "fjall ns", "crate ns", "ratio", "sqlite ns", "ratio"
