@@ -24,7 +24,7 @@ use crate::engine::Engine;
 use crate::error::{Error, ErrorKind, Result};
 use crate::sqlite::files::{Files, Role};
 use crate::sqlite::journal::Journal;
-use crate::sqlite::numbers::next_number;
+use crate::sqlite::numbers::Number;
 use crate::sqlite::pool::{Pool, SqliteSnapshot, read_sequence, run};
 use crate::sqlite::table::{SqliteTable, TableInfo};
 
@@ -105,8 +105,8 @@ impl State {
     /// Transactions need not know of it, since none conflicts with it.
     fn clear(&self, table: &TableInfo) -> Result<()> {
         let mut turn = self.journal.writer()?;
-        let sequence = turn.sequence() + 1;
-        turn.commit(Durability::Buffer, sequence, |connection| {
+        let number = turn.next(1, Durability::Buffer);
+        turn.commit(Durability::Buffer, number, |connection| {
             run(connection, table.clear_sql())
         })?;
         drop(turn);
@@ -139,9 +139,9 @@ impl Engine for Sqlite {
         if let Some(table) = self.0.find(name) {
             return Ok(self.handle(table));
         }
-        let id = turn.sequence() + 1;
-        let table = Arc::new(TableInfo::new(id, name, options.small_rows));
-        turn.commit(Durability::Buffer, id, |connection| {
+        let number = turn.next(1, Durability::Buffer);
+        let table = Arc::new(TableInfo::new(number.sequence, name, options.small_rows));
+        turn.commit(Durability::Buffer, number, |connection| {
             table.create(connection)
         })?;
         let mut tables = (self.0.tables.write()).unwrap_or_else(PoisonError::into_inner);
@@ -166,14 +166,20 @@ impl Engine for Sqlite {
         let numbers = &self.0.journal.numbers;
         match numbers.last() {
             Some(last) => Ok(last),
-            None => (self.0.pool).read(|connection| numbers.of_state(|| read_sequence(connection))),
+            None => self.0.snapshot().map(|snapshot| snapshot.sequence()),
         }
     }
 
     fn raise_sequence(&self, least: u64) -> Result<()> {
         let mut turn = self.0.journal.writer()?;
         match least > turn.sequence() {
-            true => turn.commit(Durability::Buffer, least, |_| Ok(())),
+            true => {
+                let number = Number {
+                    sequence: least,
+                    stored: false,
+                };
+                turn.commit(Durability::Buffer, number, |_| Ok(()))
+            }
             false => Ok(()),
         }
     }
@@ -241,8 +247,8 @@ impl Applier for Sqlite {
 
     fn apply(&self, commits: &mut [Writes<SqliteTable>], durability: Durability) -> Result<u64> {
         let mut turn = self.0.journal.writer()?;
-        let sequence = next_number(turn.sequence(), commits.len() as u64, durability);
-        turn.commit(durability, sequence, |connection| {
+        let number = turn.next(commits.len(), durability);
+        turn.commit(durability, number, |connection| {
             for writes in commits {
                 for rows in (writes.rows).chunk_by(|one, next| one.table == next.table) {
                     let table = &writes.tables[rows[0].table];
@@ -251,6 +257,6 @@ impl Applier for Sqlite {
             }
             Ok(())
         })?;
-        Ok(sequence)
+        Ok(number.sequence)
     }
 }

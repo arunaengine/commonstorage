@@ -10,7 +10,7 @@ use crate::config::Durability;
 use crate::error::{Error, ErrorKind, Result};
 use crate::sqlite::errors::named_error;
 use crate::sqlite::journal::{Journal, VACUUM_PAGES};
-use crate::sqlite::numbers::stored_number;
+use crate::sqlite::numbers::{Number, Numbering};
 use crate::sqlite::pool::{read_sequence, run};
 
 /// The only connection that changes rows.
@@ -22,6 +22,7 @@ pub(crate) struct WriteConnection {
     sequence: u64,
     /// The number or bound that the file holds.
     stored: u64,
+    numbering: Numbering,
 }
 
 impl WriteConnection {
@@ -31,6 +32,7 @@ impl WriteConnection {
         Ok(Self {
             sequence: stored,
             stored,
+            numbering: Numbering::default(),
             connection,
             durable: false,
         })
@@ -78,22 +80,29 @@ impl<'a> WriterTurn<'a> {
         self.writer.sequence
     }
 
-    /// Runs `work` and sets the sequence in one commit. Except for a commit that failed on the
+    /// The number of the next commit, which holds the writes of `count` callers.
+    pub(crate) fn next(&mut self, count: usize, durability: Durability) -> Number {
+        let writer = &mut *self.writer;
+        let numbers = &self.journal.numbers;
+        (writer.numbering).next(numbers, writer.sequence, count as u64, durability)
+    }
+
+    /// Runs `work` and sets the number in one commit. Except for a commit that failed on the
     /// disk, an error means that nothing has changed.
     pub(crate) fn commit(
         &mut self,
         durability: Durability,
-        sequence: u64,
+        number: Number,
         work: impl FnOnce(&Connection) -> Result<()>,
     ) -> Result<()> {
-        let stored = stored_number(self.writer.stored, sequence, durability);
+        let stored = number.in_file(self.writer.stored);
         let ready = self.prepare(durability, stored, work);
         if let Err(error) = ready {
             self.roll_back();
             return Err(self.journal.pass(error));
         }
         let commit = || run(&self.writer.connection, "COMMIT");
-        if let Err(error) = self.journal.numbers.show(sequence, durability, commit) {
+        if let Err(error) = self.journal.numbers.show(number, commit) {
             self.roll_back();
             return Err(match error.kind() {
                 // The frame that ends the commit is missing in the log, so no recovery finds it.
@@ -101,7 +110,7 @@ impl<'a> WriterTurn<'a> {
                 _ => self.journal.fail(error),
             });
         }
-        self.writer.sequence = sequence;
+        self.writer.sequence = number.sequence;
         self.writer.stored = stored;
         self.note_length();
         if self.journal.check().is_err() {

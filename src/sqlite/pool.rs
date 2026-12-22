@@ -24,9 +24,16 @@ struct Pin {
 impl SqliteSnapshot {
     /// Pins the state of the last visible commit on `connection`.
     pub(crate) fn begin(state: &Arc<State>, connection: Connection) -> Result<Self> {
-        run(&connection, "BEGIN")?;
-        // The first read fixes the state, so the number belongs to exactly this one.
-        let sequence = (state.journal.numbers).of_state(|| read_sequence(&connection))?;
+        let fix = || {
+            if !connection.is_autocommit() {
+                run(&connection, "COMMIT")?;
+            }
+            run(&connection, "BEGIN")?;
+            // Only the first read fixes the state. This one loads no page of a table.
+            run(&connection, "SELECT 1 FROM database WHERE 0")
+        };
+        let stored = || read_sequence(&connection);
+        let sequence = state.journal.numbers.of_state(fix, stored)?;
         Ok(Self(Arc::new(Pin {
             state: Arc::clone(state),
             connection: Mutex::new(Some(connection)),
