@@ -45,9 +45,10 @@ impl DatabaseKind {
         match self {
             Self::Memory => false,
             Self::Fjall => {
-                let log = name.strip_suffix(".jnl");
+                // Fjall takes every file with this ending for its log.
+                let ending = Path::new(name).extension();
                 matches!(name, "version" | "lock" | "keyspaces")
-                    || log.is_some_and(|number| number.parse::<u64>().is_ok())
+                    || ending.is_some_and(|ending| ending.eq_ignore_ascii_case("jnl"))
             }
             Self::Sqlite => {
                 // A new file has another name until it is complete.
@@ -116,7 +117,8 @@ pub enum Durability {
 pub struct OpenOptions {
     /// Create the database when the folder holds none; otherwise opening it fails with `Missing`.
     pub create: bool,
-    /// Refuse every write, new keyspace and upkeep. Opening may still finish what a crash left.
+    /// Refuse every write, new keyspace and upkeep, and create no database. Opening may still
+    /// finish what a crash left.
     pub read_only: bool,
     /// Whether write transactions are used. Without them the database keeps no conflict records.
     pub transactions: bool,
@@ -297,7 +299,7 @@ mod tests {
             ("version", [true, false]),
             ("keyspaces", [true, false]),
             ("17.jnl", [true, false]),
-            ("notes.jnl", [false, false]),
+            ("notes.jnl", [true, false]),
             ("database.sqlite", [false, true]),
             ("database.sqlite-wal", [false, true]),
             ("database.sqlite.new-journal", [false, true]),

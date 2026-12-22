@@ -125,6 +125,43 @@ pub fn clear_hides_rows(place: &Place) {
     });
 }
 
+/// Upkeep may use a key of its own in a keyspace, but a row that a caller has there is safe.
+pub fn upkeep_spares_rows(place: &Place) {
+    const KEY: &[u8] = b"\xffcheckpoint";
+    for transactions in [false, true] {
+        let options = OpenOptions::new().transactions(transactions);
+        let database = place.open_with(options).unwrap();
+        let table = rows(&database, "rows");
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    while !done.load(Ordering::Acquire) {
+                        table.release_journal().unwrap();
+                    }
+                });
+            }
+            for number in 0..400_u32 {
+                table.insert(KEY, number.to_string()).unwrap();
+                std::thread::yield_now();
+                let stored = text(table.get(KEY).unwrap());
+                if stored != Some(number.to_string()) {
+                    done.store(true, Ordering::Release);
+                }
+                assert_eq!(stored, Some(number.to_string()), "a row was changed");
+                table.clear().unwrap();
+                std::thread::yield_now();
+                let cleared = table.get(KEY).unwrap().is_none();
+                if !cleared {
+                    done.store(true, Ordering::Release);
+                }
+                assert!(cleared, "a cleared row came back");
+            }
+            done.store(true, Ordering::Release);
+        });
+    }
+}
+
 pub fn upkeep_changes_nothing(place: &Place) {
     let database = place.open();
     let table = rows(&database, "rows");

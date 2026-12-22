@@ -2,8 +2,8 @@
 //! Failed writes, locked folders and damaged files.
 
 use commonstorage::{
-    Database, DatabaseKind, Durability, Error, ErrorKind, Failure, KeyspaceOptions, OpenOptions,
-    Readable,
+    Database, DatabaseKind, Durability, Error, ErrorKind, Failure, KeyspaceOptions, LevelShape,
+    OpenOptions, Readable,
 };
 
 use crate::support::{Place, collect, files, rows, text};
@@ -142,6 +142,26 @@ pub fn missing_not_created(place: &Place) {
     place.open_with(OpenOptions::new().create(false)).unwrap();
 }
 
+/// A wrong path opened to be read is an error and not an empty database.
+pub fn read_only_creates_nothing(place: &Place) {
+    let missing = place.open_with(OpenOptions::new().read_only(true));
+    assert_eq!(missing.unwrap_err().kind(), ErrorKind::Missing);
+    assert!(!place.folder().exists());
+}
+
+/// A database that refuses writes makes no keyspace, but those it has can still be read.
+pub fn refused_creates_nothing(place: &Place) {
+    let database = place.open();
+    rows(&database, "rows").insert("key", "row").unwrap();
+    database.fail_next(Failure::AfterChange, disk_error());
+    database.sync(Durability::SyncAll).unwrap_err();
+    assert!(database.is_refused());
+    let refused = database.keyspace("other", KeyspaceOptions::default());
+    assert_eq!(refused.unwrap_err().kind(), ErrorKind::Refused);
+    assert_eq!(database.keyspace_names().unwrap(), ["rows"]);
+    assert_eq!(rows(&database, "rows").iter().count(), 1);
+}
+
 /// A database opened to be read refuses every change and keeps its rows.
 pub fn read_only_refuses(place: &Place) {
     let database = place.open();
@@ -195,6 +215,24 @@ pub fn owns_all_files(place: &Place) {
     check();
     drop((table, database));
     check();
+}
+
+/// Hints that a database cannot follow change nothing, also over many flushes.
+pub fn large_hints_ignored(place: &Place) {
+    let database = place.open();
+    let hints = KeyspaceOptions::default()
+        .block_bytes(u32::MAX)
+        .levels(LevelShape {
+            first_tables: u8::MAX,
+            table_bytes: 64 << 20,
+            growth: 10.0,
+        });
+    let table = database.keyspace("rows", hints).unwrap();
+    for number in 0..40_u32 {
+        table.insert("key", number.to_string()).unwrap();
+        table.flush().unwrap();
+    }
+    assert_eq!(text(table.get("key").unwrap()).unwrap(), "39");
 }
 
 /// Sizes and thread numbers are hints, however small.

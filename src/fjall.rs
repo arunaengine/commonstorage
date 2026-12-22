@@ -22,11 +22,17 @@ use crate::config::{
 use crate::engine::{Engine, KeyBounds, Reader, Table};
 use crate::error::{Error, ErrorKind, Result};
 use crate::read::Rows;
+use crate::write::KEY_BYTES;
 
 /// Key that a checkpoint writes back unchanged, or removes while it is absent.
 const CHECKPOINT: &[u8] = b"\xffcheckpoint";
 /// The least size of the journals that Fjall accepts as a limit.
 const JOURNAL_BYTES: u64 = 64 << 20;
+/// The largest block that Fjall writes without a panic.
+const BLOCK_BYTES: u32 = 4 << 20;
+/// Fjall slows writes down at 20 tables in the first level and stops them at 30, so merging has
+/// to begin well before.
+const FIRST_TABLES: u8 = 16;
 /// Pause between two looks at a running flush.
 const FLUSH_POLL: Duration = Duration::from_millis(10);
 
@@ -109,6 +115,11 @@ impl Fjall {
         &self.0.database
     }
 
+    fn persist(&self, durability: Durability) -> Result<()> {
+        let mode = persist_mode(durability);
+        self.inner().persist(mode).map_err(named_error)
+    }
+
     /// Runs a change while no commit runs.
     fn change_alone<T>(&self, change: impl FnOnce() -> Result<T>) -> Result<T> {
         let _lead = self.0.log.lead();
@@ -136,9 +147,16 @@ impl Engine for Fjall {
     type Batch = Batch<Self>;
 
     fn open_keyspace(&self, name: &str, options: &KeyspaceOptions) -> Result<FjallTable> {
+        #[cfg(unix)]
+        let created = !self.inner().keyspace_exists(name);
         let rows = (self.inner())
             .keyspace(name, || create_options(options))
             .map_err(named_error)?;
+        // Fjall syncs the new folder but not its name, without which a restart skips its rows.
+        #[cfg(unix)]
+        if created && let Some(parent) = rows.path().parent() {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
         Ok(FjallTable {
             rows,
             database: self.clone(),
@@ -189,14 +207,15 @@ impl Engine for Fjall {
     }
 
     fn sync(&self, durability: Durability) -> Result<()> {
-        let persist = |mode| self.inner().persist(mode).map_err(named_error);
-        persist(persist_mode(durability))?;
-        match durability {
-            Durability::Buffer => Ok(()),
-            // Fjall looks for an earlier failure before it waits for its log, and a second sync
-            // of a failed file can succeed. This call finds the failure.
-            Durability::SyncData | Durability::SyncAll => persist(PersistMode::Buffer),
+        if durability == Durability::Buffer {
+            return self.persist(durability);
         }
+        // Fjall notes a failed sync after it has given its log free, and a second sync of a
+        // failed file can succeed. In turn, the second one finds the note.
+        let _lead = self.0.log.lead();
+        self.persist(durability)?;
+        // One of Fjall's own threads may have failed while this sync waited for the log.
+        self.persist(Durability::Buffer)
     }
 
     fn strengths(&self) -> Strengths {
@@ -304,17 +323,23 @@ impl Table for FjallTable {
 
     #[inline]
     fn get(&self, key: &[u8]) -> Result<Option<ByteView>> {
+        if key.len() > KEY_BYTES {
+            return Ok(None);
+        }
         let value = self.rows.get(key).map_err(named_error)?;
         Ok(value.map(Into::into))
     }
 
     #[inline]
     fn contains_key(&self, key: &[u8]) -> Result<bool> {
-        self.rows.contains_key(key).map_err(named_error)
+        Ok(key.len() <= KEY_BYTES && self.rows.contains_key(key).map_err(named_error)?)
     }
 
     #[inline]
     fn size_of(&self, key: &[u8]) -> Result<Option<u32>> {
+        if key.len() > KEY_BYTES {
+            return Ok(None);
+        }
         self.rows.size_of(key).map_err(named_error)
     }
 
@@ -329,15 +354,15 @@ impl Table for FjallTable {
         // In turn with the commits, since one that runs meanwhile shows the state before it to
         // new snapshots.
         self.database.change_alone(|| {
-            self.database.sync(Durability::SyncAll)?;
+            self.database.persist(Durability::SyncAll)?;
             self.rows.clear().map_err(named_error)?;
-            self.rows.remove(CHECKPOINT).map_err(named_error)
+            // The rows are gone, so nothing that fails from here on may say otherwise. The next
+            // write reports a database that has failed meanwhile.
+            let _ = self.rows.remove(CHECKPOINT);
+            Ok(())
         })?;
-        // The rows are gone already. A journal file that cannot be removed yet is no failure.
-        match self.rows.rotate_memtable() {
-            Err(fjall::Error::Poisoned) => Err(named_error(fjall::Error::Poisoned)),
-            _ => Ok(()),
-        }
+        let _ = self.rows.rotate_memtable();
+        Ok(())
     }
 
     fn flush(&self) -> Result<()> {
@@ -386,17 +411,25 @@ impl Reader<FjallTable> for fjall::Snapshot {
 
     #[inline]
     fn get(&self, keyspace: &FjallTable, key: &[u8]) -> Result<Option<ByteView>> {
+        // Fjall panics on a key that is longer than any it can hold.
+        if key.len() > KEY_BYTES {
+            return Ok(None);
+        }
         let value = fjall::Readable::get(self, &keyspace.rows, key).map_err(named_error)?;
         Ok(value.map(Into::into))
     }
 
     #[inline]
     fn contains_key(&self, keyspace: &FjallTable, key: &[u8]) -> Result<bool> {
-        fjall::Readable::contains_key(self, &keyspace.rows, key).map_err(named_error)
+        Ok(key.len() <= KEY_BYTES
+            && fjall::Readable::contains_key(self, &keyspace.rows, key).map_err(named_error)?)
     }
 
     #[inline]
     fn size_of(&self, keyspace: &FjallTable, key: &[u8]) -> Result<Option<u32>> {
+        if key.len() > KEY_BYTES {
+            return Ok(None);
+        }
         fjall::Readable::size_of(self, &keyspace.rows, key).map_err(named_error)
     }
 
@@ -435,11 +468,12 @@ fn create_options(options: &KeyspaceOptions) -> KeyspaceCreateOptions {
         created = created.max_memtable_size(bytes);
     }
     if let Some(bytes) = options.block_bytes {
+        let bytes = bytes.clamp(1, BLOCK_BYTES);
         created = created.data_block_size_policy(BlockSizePolicy::all(bytes));
     }
     if let Some(shape) = options.levels {
         let strategy = Leveled::default()
-            .with_l0_threshold(shape.first_tables)
+            .with_l0_threshold(shape.first_tables.clamp(1, FIRST_TABLES))
             .with_table_target_size(shape.table_bytes)
             .with_level_ratio_policy(vec![shape.growth]);
         created = created.compaction_strategy(Arc::new(strategy));

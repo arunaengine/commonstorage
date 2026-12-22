@@ -94,6 +94,27 @@ pub fn small_reads_conflict(place: &Place) {
     assert_conflict(own.commit());
 }
 
+/// The first transaction of a new database conflicts like any later one, however many commits,
+/// snapshots and flushes come between.
+pub fn first_transaction_conflicts(place: &Place) {
+    for round in 0..16 {
+        let folder = place.folder().join(round.to_string());
+        let database = place.open_at(&folder, OpenOptions::new()).unwrap();
+        let mut transaction = database.transaction().unwrap();
+        let table = rows(&database, "rows");
+        assert_eq!(transaction.get(&table, "key").unwrap(), None);
+        table.insert("key", "other").unwrap();
+        for _ in 0..=round {
+            table.insert("unrelated", "row").unwrap();
+        }
+        let _newer = database.snapshot();
+        table.flush().unwrap();
+        table.insert("unrelated", "again").unwrap();
+        transaction.insert(&table, "key", "mine");
+        assert!(transaction.commit().unwrap_err().is_conflict());
+    }
+}
+
 pub fn range_read_conflicts(place: &Place) {
     let database = place.open();
     let table = rows(&database, "rows");
