@@ -107,6 +107,10 @@ impl Fjall {
             Compression::Always => builder = builder.journal_compression(CompressionType::Lz4),
         }
         let database = builder.open().map_err(named_error)?;
+        // Fjall takes the number zero for none when it looks for the oldest open snapshot, and
+        // would then forget what the first pin keeps.
+        database.supervisor.seqno.fetch_max(1);
+        database.supervisor.snapshot_tracker.set(1);
         let states = States {
             shown: RwLock::new(Shown {
                 before: None,
@@ -684,6 +688,22 @@ mod tests {
             assert_eq!(&*stored, number.to_string().as_bytes());
             assert_eq!(snapshot.iter(&table).count(), number as usize + 2);
         }
+    }
+
+    /// The first pin of a new database keeps the versions that a later snapshot needs.
+    #[test]
+    fn first_pin_counts() {
+        let folder = tempfile::tempdir().unwrap();
+        let (database, table) = open(folder.path());
+        table.insert("key", "old").unwrap();
+        let snapshot = database.snapshot();
+        table.flush().unwrap();
+        while database.sequence().unwrap() < 8 {
+            table.insert("key", "new").unwrap();
+        }
+        table.flush().unwrap();
+        let stored = snapshot.get(&table, "key").unwrap();
+        assert_eq!(stored, Some("old".into()));
     }
 
     /// The pin follows the commits, also without upkeep, and not beyond a running one.
