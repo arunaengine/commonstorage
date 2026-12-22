@@ -28,6 +28,8 @@ pub(crate) const VACUUM_PAGES: i64 = 1000;
 pub(crate) struct Journal {
     /// Another handle of the log file, so that a sync needs no turn to write.
     file: File,
+    /// The turn to sync that handle.
+    syncing: Mutex<()>,
     copier: Mutex<Connection>,
     writer: Mutex<WriteConnection>,
     /// Set by a write or sync with an unknown outcome. Nothing is written after it.
@@ -72,6 +74,7 @@ impl Journal {
         };
         Ok(Self {
             file,
+            syncing: Mutex::default(),
             copier: Mutex::new(copier),
             writer: Mutex::new(WriteConnection::new(writer)?),
             broken: AtomicBool::new(false),
@@ -120,6 +123,8 @@ impl Journal {
     /// Brings every visible commit to the disk. Each is in the log or in the database file,
     /// which SQLite syncs before it writes over the log.
     pub(crate) fn sync(&self, durability: Durability) -> Result<()> {
+        // The system reports a failed write to one sync only, so the next waits for its note.
+        let _turn = lock(&self.syncing);
         self.check()?;
         let synced = match durability {
             Durability::Buffer => return Ok(()),

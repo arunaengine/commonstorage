@@ -349,6 +349,10 @@ fn wrong_files_refused() {
     assert_eq!(newer, ErrorKind::Unsupported);
     // The number of the file format that SQLite itself counts.
     assert_eq!(failure(&header(19, 3)), ErrorKind::Unsupported);
+    // A newer format that this version could read but not write.
+    assert_eq!(failure(&header(18, 3)), ErrorKind::Unsupported);
+    let negative = failure(&set("UPDATE database SET sequence=-1"));
+    assert_eq!(negative, ErrorKind::Damaged);
     assert_eq!(failure(&header(0, b'x')), ErrorKind::Damaged);
     let other = failure(&set("PRAGMA application_id=7"));
     assert_eq!(other, ErrorKind::Damaged);
@@ -357,14 +361,12 @@ fn wrong_files_refused() {
         File::create(place.file("database.sqlite")).unwrap();
     });
     assert_eq!(empty, ErrorKind::Damaged);
-    let lost = failure(&|place: &Place| {
-        std::fs::rename(
-            place.file("database.sqlite"),
-            place.file("database.sqlite-wal"),
-        )
-        .unwrap();
-    });
-    assert_eq!(lost, ErrorKind::Damaged);
+    for log in ["database.sqlite-wal", "database.sqlite-journal"] {
+        let lost = failure(&|place: &Place| {
+            std::fs::rename(place.file("database.sqlite"), place.file(log)).unwrap();
+        });
+        assert_eq!(lost, ErrorKind::Damaged, "{log}");
+    }
 }
 
 /// A changed byte is an error for whoever reads it and for nobody else.
@@ -409,6 +411,7 @@ fn failed_copy_refuses() {
     handle.set_len(0).unwrap();
     let failed = adapter.trim_journal().unwrap_err();
     assert_eq!(failed.kind(), ErrorKind::Io);
+    assert!(adapter.is_refused(), "known without another write");
     let refused = put(&adapter, &table, 2, vec![2]).unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::Refused);
     for durability in [Durability::Buffer, Durability::SyncAll] {

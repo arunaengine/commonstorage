@@ -91,8 +91,8 @@ pub(crate) fn copy_named(
     Ok(copied)
 }
 
-/// Copies every keyspace of one snapshot of `source` into `target`, which must hold no rows, and
-/// syncs it. Empty keyspaces are created too. The sequence of `target` goes on where that of
+/// Copies every keyspace of one snapshot of `source` into `target`, which must hold no rows and
+/// which nobody else may write to meanwhile, and syncs it. Empty keyspaces are created too. The sequence of `target` goes on where that of
 /// `source` is, so numbers of it that the rows hold stay valid.
 pub fn copy_rows(source: &Database, target: &Database) -> Result<Vec<KeyspaceRows>> {
     fill_empty(source, None, target)

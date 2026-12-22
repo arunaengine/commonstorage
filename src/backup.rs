@@ -68,7 +68,7 @@ pub fn restore_database(
 }
 
 /// Restores a backup into an open database and syncs it. The database may have keyspaces with
-/// options of their own but no rows. The checksum comes last in a backup, so after an error the
+/// options of their own but no rows, and nobody else may write to it meanwhile. The checksum comes last in a backup, so after an error the
 /// database holds rows that nothing vouches for.
 pub fn restore_rows(input: impl Read, database: &Database) -> Result<BackupStats, BackupError> {
     check_empty(database)?;
@@ -158,6 +158,8 @@ pub struct BackupWriter<W: Write> {
     keyspace_count: u64,
     entry_count: u64,
     open_entries: Option<u64>,
+    /// Names of all keyspaces so far, since a reader refuses a name that comes twice.
+    names: HashSet<String>,
     #[cfg(unix)]
     output_id: Option<(u64, u64)>,
 }
@@ -174,6 +176,7 @@ impl<W: Write> BackupWriter<W> {
             keyspace_count: 0,
             entry_count: 0,
             open_entries: None,
+            names: HashSet::new(),
             #[cfg(unix)]
             output_id: None,
         })
@@ -197,6 +200,9 @@ impl<W: Write> BackupWriter<W> {
             ));
         }
         check_length(name.as_bytes(), MAX_NAME_BYTES)?;
+        if !self.names.insert(name.to_owned()) {
+            return Err(BackupError::DuplicateKeyspace(name.to_owned()));
+        }
         self.write_hashed(&[RECORD_BEGIN_KEYSPACE])?;
         self.write_prefixed(name.as_bytes())?;
         self.open_entries = Some(0);
@@ -204,6 +210,7 @@ impl<W: Write> BackupWriter<W> {
         Ok(())
     }
 
+    /// Writes one entry. The keys of a keyspace must differ: a restore keeps the last of two.
     pub fn entry(&mut self, key: &[u8], value: &[u8]) -> Result<(), BackupError> {
         self.open_entry(key)?;
         self.write_prefixed(value)?;
@@ -265,7 +272,8 @@ impl<W: Write> BackupWriter<W> {
         self.database_at(db, &db.snapshot(), prefix)
     }
 
-    /// Writes every keyspace of `db` as `snapshot` shows it, like [`Self::database`].
+    /// Writes every keyspace of `db` as `snapshot` shows it, like [`Self::database`]. One that is
+    /// younger than the snapshot comes out empty.
     pub fn database_at(
         &mut self,
         db: &Database,
@@ -285,7 +293,7 @@ impl<W: Write> BackupWriter<W> {
     }
 
     /// Writes the files below `dir` in name order, keyed by relative path; a directory's key ends
-    /// with `/`. Names `skip` accepts and entries that vanish meanwhile are left out. `hold` runs
+    /// with `/`. A `dir` that does not exist has no files. Names `skip` accepts and entries that vanish meanwhile are left out. `hold` runs
     /// for each top level directory, and its value is kept while that directory is read.
     pub fn tree<G>(
         &mut self,
@@ -563,6 +571,8 @@ impl<R: Read> BackupReader<R> {
                 let value = match sink(&key)? {
                     Some(mut out) => {
                         self.copy_hashed(&mut out)?;
+                        // A writer with a buffer would hide a full disk when it drops.
+                        out.flush()?;
                         Vec::new()
                     }
                     None => self.read_hashed_bytes(MAX_VALUE_BYTES)?,
@@ -599,13 +609,17 @@ impl<R: Read> BackupReader<R> {
     /// [`BackupWriter::tree`] wrote them. Each file is synced, the folders are not:
     /// [`Staging::publish`] does that.
     ///
-    /// A path that leaves `root` is refused, and so is one `accept` does not take. No file is
-    /// replaced. Give it a new folder, since it follows links that are there already.
+    /// `root` must be new or empty, since links in it could lead elsewhere. A path that leaves it
+    /// is refused, and so is one `accept` does not take. No file is replaced.
     pub fn tree(&mut self, root: &Path, accept: impl Fn(&str) -> bool) -> Result<(), BackupError> {
         if self.open_entries.is_none() {
             return Err(BackupError::InvalidStructure("no keyspace is open"));
         }
         std::fs::create_dir_all(root)?;
+        if std::fs::read_dir(root)?.next().is_some() {
+            let message = format!("{} is not empty", root.display());
+            return Err(std::io::Error::new(ErrorKind::AlreadyExists, message).into());
+        }
         loop {
             let mut value = None;
             let record = self.next_with(|key| {
@@ -796,6 +810,42 @@ mod tests {
         };
         assert_eq!(records[2], streamed);
         assert_eq!(sunk, b"v2");
+    }
+
+    /// A value that is lost when its writer empties its buffer fails the entry.
+    #[test]
+    fn full_sink_noticed() {
+        struct Full;
+        impl std::io::Write for Full {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::StorageFull.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let bytes = sample_backup();
+        let mut reader = BackupReader::new(&bytes[..]).unwrap();
+        reader.next_record().unwrap();
+        let entry = reader.next_with(|_| Ok(Some(std::io::BufWriter::new(Full))));
+        assert!(matches!(entry, Err(BackupError::Io(error))
+            if error.kind() == std::io::ErrorKind::StorageFull));
+    }
+
+    /// A reader refuses a name that comes twice, so the writer does too.
+    #[test]
+    fn repeated_name_refused() {
+        let database = Database::memory();
+        database
+            .keyspace("items", KeyspaceOptions::default())
+            .unwrap();
+        let mut writer = BackupWriter::new(Vec::new(), 1).unwrap();
+        writer.database(&database, "main/").unwrap();
+        let repeated = writer.database(&database, "main/");
+        assert!(matches!(repeated, Err(BackupError::DuplicateKeyspace(name))
+            if name == "main/items"));
+        writer.database(&database, "other/").unwrap();
+        assert_eq!(read_all(&writer.finish().unwrap().0).unwrap().len(), 4);
     }
 
     /// The writer refuses a name and a key that the reader refuses at their length.

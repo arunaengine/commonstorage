@@ -15,6 +15,7 @@ use crate::error::{Error, ErrorKind, Result};
 use crate::sqlite::errors::named_error;
 
 const LOG_FILE: &str = "database.sqlite-wal";
+const JOURNAL_FILE: &str = "database.sqlite-journal";
 const NEW_FILE: &str = "database.sqlite.new";
 const LOCK_FILE: &str = "lock";
 const LOCK_TRIES: usize = 3;
@@ -101,11 +102,18 @@ impl Files {
         if self.database.try_exists()? {
             return Ok(());
         }
-        let log = self.folder.join(LOG_FILE);
-        if log.metadata().is_ok_and(|log| log.len() > 0) {
-            // A new database would take its rows for its own.
-            let message = format!("{} has lost its database", log.display());
-            return Err(Error::new(ErrorKind::Damaged, message));
+        for left in [LOG_FILE, JOURNAL_FILE] {
+            let left = self.folder.join(left);
+            let length = match left.metadata() {
+                Ok(left) => left.len(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(error) => return Err(error.into()),
+            };
+            if length > 0 {
+                // A new database would take its rows for its own.
+                let message = format!("{} has lost its database", left.display());
+                return Err(Error::new(ErrorKind::Damaged, message));
+            }
         }
         let new = self.folder.join(NEW_FILE);
         // A journal that is left would be applied to the new file, so the journals go first.
@@ -217,8 +225,13 @@ fn check_identity(connection: &Connection) -> Result<()> {
         let message = format!("the file has the layout {layout}, not {LAYOUT}");
         return Err(Error::new(kind, message));
     }
+    if connection.is_readonly("main").map_err(named_error)? {
+        let message = "a newer SQLite wrote the file, and this one can only read it";
+        return Err(Error::new(ErrorKind::Unsupported, message));
+    }
+    // Runs to the end of the statement, since the change is written only after its one row.
     let mode: String = connection
-        .pragma_update_and_check(None, "journal_mode", "wal", |row| row.get(0))
+        .query_one("PRAGMA journal_mode=wal", [], |row| row.get(0))
         .map_err(named_error)?;
     if mode != "wal" {
         let message = format!("the file cannot use a write log, only {mode}");

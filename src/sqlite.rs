@@ -187,6 +187,10 @@ impl Engine for Sqlite {
         self.0.journal.sync(durability)
     }
 
+    fn is_refused(&self) -> bool {
+        self.0.journal.check().is_err()
+    }
+
     fn strengths(&self) -> Strengths {
         Strengths {
             cheap_syncs: false,

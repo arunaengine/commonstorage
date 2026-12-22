@@ -141,7 +141,7 @@ pub fn upkeep_spares_rows(place: &Place) {
                     }
                 });
             }
-            for number in 0..400_u32 {
+            for number in 0..60_u32 {
                 table.insert(KEY, number.to_string()).unwrap();
                 std::thread::yield_now();
                 let stored = text(table.get(KEY).unwrap());

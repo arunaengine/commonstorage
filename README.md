@@ -70,7 +70,7 @@ The words below bind every adapter. A caller may rely on them and on nothing els
   leave a part of the rows, so clear only what can be built again.
 - `compact`, `flush`, `release_journal` and `trim_journal` change no row and may run at any time. A transaction that
   read a whole keyspace may conflict with them and is then run again like after any conflict. `compact` works on
-  one keyspace.
+  at least the one keyspace.
 - `disk_bytes`, `journal_bytes` and `buffer_bytes` are cheap enough to be asked before every commit. The first two may
   wait for a commit that is being written to disk.
 
@@ -171,7 +171,7 @@ they work with every adapter and from each to each.
 ## What is kept and verified
 
 - Both ways keep every keyspace, also an empty one, and every row. A copy also keeps the sequence: that of the target is
-  not below that of the source. A backup holds no sequence, so a restored database counts from its own start.
+  not below that of the source, unless the source holds no rows. A backup holds no sequence, so a restored database counts from its own start.
 - Neither keeps the options of a keyspace. `copy_database` and `migrate_database` let the caller create keyspaces with
   options first, and `restore_rows` takes a database that has them.
 - A backup ends with the number of its keyspaces and rows and a BLAKE3 checksum over all names, keys and values. A backup
@@ -180,7 +180,7 @@ they work with every adapter and from each to each.
 - A copy is closed, opened again and read in full. The number of rows and the hash of each keyspace must be those of the
   source, or it fails with `Damaged`.
 - Version 1 of the backup format does not change, so old backups stay readable.
-- `BackupReader::tree` puts files only below the folder it is given. It refuses absolute paths, `..`, on Windows also
+- `BackupReader::tree` puts files only below the folder it is given, which must be new or empty. It refuses absolute paths, `..`, on Windows also
   names of drives and streams, and a file that exists. `BackupWriter::tree` refuses links.
 
 ## What an export holds
@@ -202,9 +202,13 @@ they work with every adapter and from each to each.
 ## What an error or a crash leaves behind
 
 - Restores, moves and exports to a path need a target that does not exist in a folder that does. They build it in a folder
-  `.unfinished-*` beside the target, which only its owner may enter, and sync it. Only then it gets the name of the
-  target, and never replaces anything. An error removes the unfinished folder.
-- After a crash the unfinished folder stays and the target does not exist. Delete that folder and start again.
-- If only the sync after the renaming fails, the call reports it although the target is there and complete.
+  `.unfinished-*` beside the target and sync it. Only then it gets the name of the target, and it replaces nothing. An
+  error removes the unfinished folder.
+- On Unix only its owner may enter the unfinished folder. On Windows it has the rights of the folder around it.
+- After a crash the unfinished folder may stay. Delete it. A target that exists is complete; without one start again.
+- If only the sync after the renaming fails, the call reports it although the target is there and complete. Windows has no
+  such sync, so a power loss right after success may still take the name of the target.
+- A file system that cannot refuse to replace a name, such as NFS, may replace an empty folder that appears under the name
+  of the target in the last moment.
 - `restore_rows`, `copy_rows` and `copy_database` write where the caller tells them. After an error the rows there are of
   no use.

@@ -128,11 +128,11 @@ impl Pool {
 
 /// The number of the last commit that `connection` sees.
 pub(crate) fn read_sequence(connection: &Connection) -> Result<u64> {
-    connection
+    let sequence: i64 = connection
         .prepare_cached("SELECT sequence FROM database WHERE id=0")
-        .and_then(|mut statement| statement.query_row([], |row| row.get::<_, i64>(0)))
-        .map(i64::cast_unsigned)
-        .map_err(named_error)
+        .and_then(|mut statement| statement.query_row([], |row| row.get(0)))
+        .map_err(named_error)?;
+    u64::try_from(sequence).map_err(|error| Error::new(ErrorKind::Damaged, error))
 }
 
 /// Runs a statement that has no parameters and gives no rows.
