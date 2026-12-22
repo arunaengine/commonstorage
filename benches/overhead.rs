@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Compares plain Fjall with the same work through this crate on Fjall and on SQLite, in turns on
-//! equal databases.
+//! equal databases. Words on the command line choose cases, `ROUNDS` sets the rounds, and
+//! `SIDE=crate` runs one side alone, so that its instructions can be counted.
 
 use std::hint::black_box;
 use std::path::Path;
@@ -10,7 +11,6 @@ use commonstorage::{Database, DatabaseKind, KeyspaceOptions, OpenOptions, Readab
 use fjall::Readable as _;
 
 const ROWS: u64 = 400_000;
-const ROUNDS: usize = 9;
 /// Point reads and short scans per round.
 const READS: u64 = 100_000;
 const SCANS: u64 = 40_000;
@@ -96,11 +96,24 @@ fn compare(
     through: impl Fn() -> u64,
     sqlite: impl Fn() -> u64,
 ) {
+    let mut words = std::env::args()
+        .skip(1)
+        .filter(|word| !word.starts_with('-'));
+    if !words.all(|word| name.contains(&word)) {
+        return;
+    }
+    let setting = |name| std::env::var(name).ok();
+    let rounds = setting("ROUNDS").map_or(9, |rounds| rounds.parse().unwrap());
+    let only = setting("SIDE");
     let sides: [&dyn Fn() -> u64; 3] = [&plain, &through, &sqlite];
+    let names = ["fjall", "crate", "sqlite"];
     let mut times = [const { Vec::<Duration>::new() }; 3];
-    for round in 0..=ROUNDS {
+    for round in 0..=rounds {
         for turn in 0..sides.len() {
             let side = (turn + round) % sides.len();
+            if only.as_ref().is_some_and(|only| only != names[side]) {
+                continue;
+            }
             let work = sides[side];
             let started = Instant::now();
             black_box(work());
@@ -112,7 +125,8 @@ fn compare(
     }
     let [plain, through, sqlite] = times.map(|mut times| {
         times.sort_unstable();
-        times[times.len() / 2].as_nanos() as f64 / operations as f64
+        let median = times.get(times.len() / 2).copied().unwrap_or_default();
+        median.as_nanos() as f64 / operations as f64
     });
     println!(
         "{name:<22} {plain:>12.1} {through:>12.1} {:>8.3} {sqlite:>12.1} {:>8.3}",
