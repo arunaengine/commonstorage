@@ -482,6 +482,8 @@ fn wrong_files_refused() {
     assert_eq!(failure(&header(18, 3)), ErrorKind::Unsupported);
     let negative = failure(&set("UPDATE database SET sequence=-1"));
     assert_eq!(negative, ErrorKind::Damaged);
+    let negative = failure(&set("INSERT INTO keyspaces VALUES(-1, 'rows', 'rows', 0)"));
+    assert_eq!(negative, ErrorKind::Damaged);
     assert_eq!(failure(&header(0, b'x')), ErrorKind::Damaged);
     let other = failure(&set("PRAGMA application_id=7"));
     assert_eq!(other, ErrorKind::Damaged);

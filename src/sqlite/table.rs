@@ -102,7 +102,9 @@ impl TableInfo {
         let sql = "SELECT id, name, table_name, small_rows FROM keyspaces";
         let read = |row: &Row<'_>| {
             let name: String = row.get(1)?;
-            let id = row.get::<_, i64>(0)?.cast_unsigned();
+            let id = row.get(0)?;
+            let wrong = |_| rusqlite::Error::IntegralValueOutOfRange(0, id);
+            let id = u64::try_from(id).map_err(wrong)?;
             Ok(Self::stored(id, &name, row.get(2)?, row.get(3)?))
         };
         connection
