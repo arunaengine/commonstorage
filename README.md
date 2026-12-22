@@ -137,6 +137,8 @@ The adapter works around what it can. These cases remain:
   in this moment a commit over several keyspaces may be there in part. Commits with `SyncData` or `SyncAll` are safe.
 - If the disk fails while a database is opened that was cleared shortly before it closed, the cleared rows can come back.
 - A database with more than 1,000 keyspaces can hang when it is opened.
+- If about 1,000 commits go over the buffer limit of a keyspace during one long flush, Fjall's threads can end up waiting
+  for each other, and no write ends any more. The adapter asks for at least four threads, so that this is unlikely.
 
 ## Hints
 

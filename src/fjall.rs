@@ -36,6 +36,9 @@ const BLOCK_BYTES: u32 = 4 << 20;
 /// Fjall slows writes down at 20 tables in the first level and stops them at 30, so merging has
 /// to begin well before.
 const FIRST_TABLES: u8 = 16;
+/// The least number of Fjall's threads. One that puts work into their full queue waits for the
+/// others to empty it, and if all of them do, no write ends any more.
+const WORKER_THREADS: usize = 4;
 /// Fjall's own size of a memtable, and the least target size of a table. Fjall merges nothing
 /// into tables of more than 50 times that size, which one memtable must stay well below.
 const BUFFER_BYTES: u64 = 64 << 20;
@@ -107,9 +110,8 @@ impl Fjall {
         if let Some(bytes) = options.journal_bytes {
             builder = builder.max_journaling_size(bytes.max(JOURNAL_BYTES));
         }
-        if let Some(threads) = options.worker_threads {
-            builder = builder.worker_threads(threads.max(1));
-        }
+        let threads = options.worker_threads.unwrap_or(WORKER_THREADS);
+        builder = builder.worker_threads(threads.max(WORKER_THREADS));
         match options.journal_compression {
             Compression::Standard => {}
             Compression::Never => builder = builder.journal_compression(CompressionType::None),
@@ -930,6 +932,31 @@ mod tests {
             "{} of {full}",
             table.disk_bytes()
         );
+    }
+
+    /// Three flushes that hang leave a thread for the work of another keyspace.
+    #[test]
+    fn small_pool_grows() {
+        use fjall::AbstractTree;
+
+        let folder = tempfile::tempdir().unwrap();
+        let options = OpenOptions::new().worker_threads(1);
+        let database = Database::open(DatabaseKind::Fjall, folder.path(), options).unwrap();
+        let table = |name| database.keyspace(name, KeyspaceOptions::default()).unwrap();
+        let slow = ["one", "two", "three"].map(table);
+        let trees = (slow.each_ref()).map(|table| &adapter(&database, table).rows);
+        let held = trees.map(|rows| rows.tree.get_flush_lock());
+        for (table, rows) in slow.iter().zip(trees) {
+            table.insert("key", "row").unwrap();
+            rows.rotate_memtable().unwrap();
+        }
+        let free = table("free");
+        free.insert("key", "row").unwrap();
+        let (ended_tx, ended) = mpsc::channel();
+        std::thread::spawn(move || ended_tx.send(free.flush()));
+        let flushed = ended.recv_timeout(Duration::from_secs(20));
+        drop(held);
+        flushed.expect("a flush waits for the others").unwrap();
     }
 
     /// A keyspace whose name could not be synced is not handed out by the next attempt either.
