@@ -3,6 +3,8 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+#[cfg(unix)]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockWriteGuard};
 use std::time::Duration;
@@ -55,6 +57,9 @@ struct Open {
     transactions: bool,
     log: Arc<CommitLog<FjallTable>>,
     states: States,
+    /// Whether the name of a keyspace may not be on disk yet. Held while one is created.
+    #[cfg(unix)]
+    unsynced: Mutex<bool>,
 }
 
 /// Which state new snapshots show. Upkeep can publish a number above that of a commit that is
@@ -123,6 +128,8 @@ impl Fjall {
             transactions: options.transactions,
             log: Arc::default(),
             states,
+            #[cfg(unix)]
+            unsynced: Mutex::new(!options.read_only),
         })))
     }
 
@@ -205,14 +212,19 @@ impl Engine for Fjall {
 
     fn open_keyspace(&self, name: &str, options: &KeyspaceOptions) -> Result<FjallTable> {
         #[cfg(unix)]
-        let created = !self.inner().keyspace_exists(name);
+        let mut unsynced = (self.0.unsynced.lock()).unwrap_or_else(PoisonError::into_inner);
+        #[cfg(unix)]
+        if !self.inner().keyspace_exists(name) {
+            *unsynced = true;
+        }
         let rows = (self.inner())
             .keyspace(name, || create_options(options))
             .map_err(named_error)?;
         // Fjall syncs the new folder but not its name, without which a restart skips its rows.
         #[cfg(unix)]
-        if created && let Some(parent) = rows.path().parent() {
+        if *unsynced && let Some(parent) = rows.path().parent() {
             std::fs::File::open(parent)?.sync_all()?;
+            *unsynced = false;
         }
         Ok(FjallTable {
             rows,
@@ -912,6 +924,28 @@ mod tests {
             "{} of {full}",
             table.disk_bytes()
         );
+    }
+
+    /// A keyspace whose name could not be synced is not handed out by the next attempt either.
+    #[cfg(unix)]
+    #[test]
+    fn unsynced_keyspace_waits() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let place = tempfile::tempdir().unwrap();
+        let (database, _table) = open(place.path());
+        let folder = place.path().join("keyspaces");
+        let allow = |mode| {
+            std::fs::set_permissions(&folder, PermissionsExt::from_mode(mode)).unwrap();
+        };
+        // New names are allowed, but not to open the folder for a sync.
+        allow(0o300);
+        let as_root = std::fs::read_dir(&folder).is_ok();
+        let create = || database.keyspace("new", KeyspaceOptions::default());
+        let tries = [create().map(drop), create().map(drop)];
+        allow(0o700);
+        assert!(as_root || tries.iter().all(Result::is_err), "{tries:?}");
+        create().unwrap().insert("key", "row").unwrap();
     }
 
     /// Fjall's threads end once a flush has failed, and no writer may wait for them.
