@@ -107,9 +107,10 @@ impl PagedRows {
             Some(next) => self.start = Bound::Excluded(next),
             None => self.met = true,
         }
+        // Only an end without rows asks for more.
         match reverse {
-            true => self.back.extend(page.rows),
-            false => self.front.extend(page.rows),
+            true => self.back = page.rows.into(),
+            false => self.front = page.rows.into(),
         }
         Ok(())
     }

@@ -6,8 +6,9 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use byteview::ByteView;
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Row};
-use xxhash_rust::xxh3::Xxh3Default;
+use xxhash_rust::xxh3::{Xxh3Default, xxh3_64};
 
 use crate::buffered::{KeyspaceId, Write};
 use crate::engine::{KeyBounds, Reader, Table};
@@ -22,6 +23,8 @@ use crate::sqlite::pool::SqliteSnapshot;
 const EARLY_BYTES: usize = 4096;
 /// Bytes of keys and values after which a page ends, however few rows it has.
 const PAGE_BYTES: usize = 1 << 20;
+/// Bytes of a row that are hashed in one piece.
+const SHORT_BYTES: usize = 240;
 /// Characters of a keyspace name that its table name keeps.
 const NAME_CHARS: usize = 60;
 
@@ -56,11 +59,14 @@ impl TableInfo {
     fn stored(id: KeyspaceId, name: &str, table_name: String, small_rows: bool) -> Self {
         let table = format!("\"{}\"", table_name.replace('"', "\"\""));
         let page = |limit: &str, range: &str, order: &str| {
-            format!(
-                "SELECT key, length(value), checksum, \
-                 CASE WHEN length(value)<={limit} THEN value END \
-                 FROM {table} WHERE {range} ORDER BY key {order}"
-            )
+            // Short rows are read as they are, since asking for each length takes a while.
+            let value = match small_rows {
+                true => "value".to_owned(),
+                false => {
+                    format!("CASE WHEN length(value)<={limit} THEN value ELSE length(value) END")
+                }
+            };
+            format!("SELECT key, checksum, {value} FROM {table} WHERE {range} ORDER BY key {order}")
         };
         let (open, closed) = ("key>=?1", "key>=?1 AND key<?2");
         // Without a second tree a row can be replaced where it is.
@@ -176,12 +182,14 @@ impl TableInfo {
         let sql = &self.pages[usize::from(end.is_some()) * 2 + usize::from(reverse)];
         let mut statement = connection.prepare_cached(sql).map_err(named_error)?;
         let early = EARLY_BYTES as i64;
-        let mut found = match &end {
-            Some(end) => statement.query((&*start, &**end, early)),
-            None => statement.query((&*start, early)),
+        let mut found = match (&end, self.small_rows) {
+            (Some(end), true) => statement.query((&*start, &**end)),
+            (Some(end), false) => statement.query((&*start, &**end, early)),
+            (None, true) => statement.query((&*start,)),
+            (None, false) => statement.query((&*start, early)),
         }
         .map_err(named_error)?;
-        let (mut rows, mut bytes) = (Vec::new(), 0);
+        let (mut rows, mut bytes) = (Vec::with_capacity(limit), 0);
         while rows.len() < limit && bytes < PAGE_BYTES {
             let Some(row) = found.next().map_err(named_error)? else {
                 return Ok(Page { rows, next: None });
@@ -199,12 +207,13 @@ impl TableInfo {
 
     fn read_pair(&self, row: &Row<'_>) -> Result<Pair> {
         let key = blob(row, 0).map_err(named_error)?;
-        let size: u32 = row.get(1).map_err(named_error)?;
-        if size as usize > EARLY_BYTES {
+        // A long value has only its length here.
+        if let ValueRef::Integer(size) = row.get_ref(2).map_err(named_error)? {
+            let size = u32::try_from(size).unwrap_or(u32::MAX);
             return Ok((key.into(), PagedValue::Late(size)));
         }
-        let value = blob(row, 3).map_err(named_error)?;
-        self.check(key, value, row.get(2).map_err(named_error)?)?;
+        let value = blob(row, 2).map_err(named_error)?;
+        self.check(key, value, row.get(1).map_err(named_error)?)?;
         Ok((key.into(), PagedValue::Read(value.into())))
     }
 
@@ -252,12 +261,28 @@ impl TableInfo {
 
 /// Stored with every row, since SQLite checks its log but not its database file.
 pub(crate) fn checksum(key: &[u8], value: &[u8]) -> i64 {
-    let mut hash = Xxh3Default::new();
     // Keys have up to 65,535 bytes. The length keeps the end of a key from passing as value.
-    hash.update(&(key.len() as u32).to_le_bytes());
-    hash.update(key);
-    hash.update(value);
-    i64::from(hash.digest() as i32)
+    let length = (key.len() as u32).to_le_bytes();
+    let parts = [&length[..], key, value];
+    let mut short = [0; SHORT_BYTES];
+    let hash = match short.get_mut(..length.len() + key.len() + value.len()) {
+        // The hash of one piece is the same as that of its parts, and much faster.
+        Some(row) => {
+            let mut rest = &mut *row;
+            for part in parts {
+                let (start, end) = rest.split_at_mut(part.len());
+                start.copy_from_slice(part);
+                rest = end;
+            }
+            xxh3_64(row)
+        }
+        None => {
+            let mut hash = Xxh3Default::new();
+            parts.iter().for_each(|part| hash.update(part));
+            hash.digest()
+        }
+    };
+    i64::from(hash as i32)
 }
 
 /// The smallest key above `key`.

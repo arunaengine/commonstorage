@@ -70,6 +70,13 @@ fn put(adapter: &Sqlite, table: &SqliteTable, key: u32, value: Vec<u8>) -> Resul
 fn stored_layout_fixed() {
     assert_eq!(checksum(b"key", b"value"), 1_518_060_798);
     assert_eq!(checksum(b"k", &[b'x'; 300]), -1_038_632_812);
+    // Short rows are hashed in another way, with the same result.
+    for length in [0, 1, 200, 234, 235, 236, 237, 300] {
+        let value = &[b'x'; 300][..length];
+        let whole = [&1_u32.to_le_bytes()[..], b"k", value].concat();
+        let expected = xxhash_rust::xxh3::xxh3_64(&whole) as i32;
+        assert_eq!(checksum(b"k", value), i64::from(expected), "{length}");
+    }
     let place = Place::new();
     let database = place.open();
     rows(&database, "Some rows").insert("key", "value").unwrap();
