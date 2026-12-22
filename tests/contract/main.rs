@@ -6,6 +6,7 @@
 mod conflicts;
 mod durability;
 mod failures;
+mod groups;
 mod keyspaces;
 mod order;
 mod snapshots;
@@ -89,6 +90,14 @@ contract! {
         conflicts::counter_loses_nothing,
         conflicts::write_skew_fails,
         conflicts::transactions_turned_off,
+        groups::waiting_share_sync,
+        groups::quick_commits_pass,
+        groups::groups_keep_order,
+        groups::conflicts_in_group,
+        groups::groups_cause_conflicts,
+        groups::failure_reaches_members,
+        groups::panic_frees_waiters,
+        groups::sums_never_change,
         failures::failed_commit_refuses,
         failures::failed_sync_refuses,
         failures::invalid_rows_fail,
