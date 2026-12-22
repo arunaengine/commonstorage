@@ -251,6 +251,23 @@ impl Database {
         let mut next = self.0.failure.lock().unwrap_or_else(|e| e.into_inner());
         *next = Some((failure, error));
     }
+
+    /// Runs `work` while no commit runs and all of them wait.
+    #[cfg(feature = "test-hooks")]
+    pub fn hold_commits<T>(&self, work: impl FnOnce() -> T) -> T {
+        each_engine!(AnyEngine, &self.0.engine, engine => {
+            let _lead = crate::buffered::Applier::log(engine).lead();
+            work()
+        })
+    }
+
+    /// Commits that wait for another one now.
+    #[cfg(feature = "test-hooks")]
+    pub fn waiting_commits(&self) -> usize {
+        each_engine!(AnyEngine, &self.0.engine, engine => {
+            crate::buffered::Applier::log(engine).waiting()
+        })
+    }
 }
 
 impl std::fmt::Debug for Database {
@@ -298,27 +315,27 @@ impl Shared {
         self.id
     }
 
-    /// Applies a commit and remembers which commits a durable one brought to the disk.
-    pub(crate) fn commit(
+    /// Runs one commit of the database, which may hold those of several callers. `commit` returns
+    /// the sequence after it.
+    pub(crate) fn apply_commits(
         &self,
         durability: Durability,
-        commit: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
-        if durability == Durability::Buffer {
-            return self.apply(commit);
-        }
-        let before = self.sequence();
-        self.apply(commit)?;
-        self.sync_count.fetch_add(1, Ordering::Relaxed);
-        if let (Ok(before), Ok(after)) = (before, self.sequence()) {
-            // With exactly one new commit it is this one. Others may not be on disk yet.
-            let covered = if after == before + 1 { after } else { before };
-            self.data_syncs.cover(Some(covered));
+        commit: impl FnOnce() -> Result<u64>,
+    ) -> Result<u64> {
+        let mut sequence = 0;
+        self.apply(|| {
+            sequence = commit()?;
+            Ok(())
+        })?;
+        if durability > Durability::Buffer {
+            self.sync_count.fetch_add(1, Ordering::Relaxed);
+            // It brought all earlier commits to the disk with it.
+            self.data_syncs.cover(Some(sequence));
             if durability == Durability::SyncAll {
-                self.full_syncs.cover(Some(covered));
+                self.full_syncs.cover(Some(sequence));
             }
         }
-        Ok(())
+        Ok(sequence)
     }
 
     fn check_refused(&self) -> Result<()> {

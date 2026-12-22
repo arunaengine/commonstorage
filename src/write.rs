@@ -7,7 +7,9 @@ use byteview::ByteView;
 
 use crate::config::Durability;
 use crate::database::Shared;
-use crate::engine::{AnyBatch, AnyKeyspace, AnyTransaction, Reader, Writer, with_keyspace};
+use crate::engine::{
+    AnyBatch, AnyKeyspace, AnyTransaction, Reader, Writer, each_engine, with_keyspace,
+};
 use crate::error::{Error, ErrorKind, Result};
 use crate::keyspace::Keyspace;
 use crate::read::impl_readable;
@@ -84,10 +86,7 @@ impl WriteBatch {
         };
         with_keyspace!(
             AnyBatch, writes, table,
-            (batch, table) => match value {
-                Some(value) => batch.insert(table, key, value),
-                None => batch.remove(table, key),
-            },
+            (batch, table) => batch.write(table, key, value),
             ()
         );
     }
@@ -98,19 +97,9 @@ impl WriteBatch {
         if self.len == 0 {
             return Ok(());
         }
-        let durability = self.durability;
-        self.database
-            .commit(durability, || commit_batch(writes, durability))
-    }
-}
-
-fn commit_batch(writes: AnyBatch, durability: Durability) -> Result<()> {
-    match writes {
-        AnyBatch::Memory(batch) => batch.commit(durability),
-        #[cfg(feature = "fjall")]
-        AnyBatch::Fjall(batch) => batch.commit(durability),
-        #[cfg(feature = "sqlite")]
-        AnyBatch::Sqlite(batch) => batch.commit(durability),
+        each_engine!(
+            AnyBatch, writes, batch => batch.commit(self.durability, &self.database)
+        )
     }
 }
 
@@ -181,10 +170,7 @@ impl WriteTransaction {
         };
         with_keyspace!(
             AnyTransaction, &mut self.inner, table,
-            (transaction, table) => match value {
-                Some(value) => transaction.insert(table, key, value),
-                None => transaction.remove(table, key),
-            },
+            (transaction, table) => transaction.write(table, key, value),
             ()
         );
     }
@@ -197,14 +183,10 @@ impl WriteTransaction {
         if self.writes == 0 {
             return Ok(());
         }
-        let (inner, durability) = (self.inner, self.durability);
-        self.database.commit(durability, || match inner {
-            AnyTransaction::Memory(transaction) => transaction.commit(durability),
-            #[cfg(feature = "fjall")]
-            AnyTransaction::Fjall(transaction) => transaction.commit(durability),
-            #[cfg(feature = "sqlite")]
-            AnyTransaction::Sqlite(transaction) => transaction.commit(durability),
-        })
+        each_engine!(
+            AnyTransaction, self.inner,
+            transaction => transaction.commit(self.durability, &self.database)
+        )
     }
 
     /// Discards all writes, as dropping the transaction does.

@@ -7,11 +7,11 @@ use std::sync::{self, Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use byteview::ByteView;
 
-use crate::buffered::{BaseSnapshot, Buffered, CommitLog, CommitWrites, KeyspaceId, TableSource};
+use crate::buffered::{Applier, Batch, Buffered, CommitLog, KeyspaceId, Writes};
 use crate::config::{Durability, KeyspaceOptions, Strengths};
-use crate::engine::{Engine, KeyBounds, Reader, Table, Writer};
+use crate::engine::{Engine, KeyBounds, Reader, Table};
 use crate::error::{Error, Result};
-use crate::paged::{Page, PagedRows, PagedValue, Pair};
+use crate::paged::{Page, PageSource, PagedRows, PagedValue, Pair};
 use crate::read::{Rows, value_size};
 
 /// A database in memory. Its rows end with its last handle.
@@ -21,7 +21,7 @@ pub(crate) struct Memory(Arc<State>);
 #[derive(Default)]
 struct State {
     rows: RwLock<Tables>,
-    log: Arc<CommitLog>,
+    log: Arc<CommitLog<MemoryTable>>,
     /// How many open snapshots read each sequence.
     snapshots: Mutex<BTreeMap<u64, usize>>,
 }
@@ -52,19 +52,18 @@ impl State {
         (self.snapshots.lock()).unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn commit(&self, writes: &CommitWrites) -> Result<u64> {
+    fn commit(&self, commits: &[Writes<MemoryTable>]) -> Result<u64> {
         let mut rows = self.write();
-        if let Some(id) = writes.keys().find(|id| !rows.tables.contains_key(id)) {
-            return Err(Error::deleted(&id.to_string()));
-        }
-        let sequence = rows.sequence + 1;
-        rows.sequence = sequence;
-        for (id, writes) in writes {
-            for (key, value) in writes.iter() {
-                rows.put(*id, key, value.clone(), sequence);
+        for writes in commits {
+            rows.sequence += 1;
+            let sequence = rows.sequence;
+            for write in &writes.rows {
+                let id = writes.tables[write.table].id;
+                rows.put(id, &write.key, write.value.clone(), sequence);
             }
         }
         let oldest = self.snapshots().keys().next().copied();
+        let sequence = rows.sequence;
         rows.prune(oldest.unwrap_or(sequence));
         Ok(sequence)
     }
@@ -76,6 +75,8 @@ impl Tables {
             return;
         };
         let versions = table.entry(key.clone()).or_default();
+        // The last write of a commit to a key wins.
+        versions.pop_if(|(written, _)| *written == sequence);
         if !versions.is_empty() || value.is_none() {
             self.outdated.insert((sequence, id, key.clone()));
         }
@@ -112,8 +113,8 @@ fn visible(versions: &Versions, sequence: u64) -> Option<&ByteView> {
 impl Engine for Memory {
     type Keyspace = MemoryTable;
     type Snapshot = MemorySnapshot;
-    type Transaction = Buffered<MemorySnapshot>;
-    type Batch = MemoryBatch;
+    type Transaction = Buffered<Self>;
+    type Batch = Batch<Self>;
 
     fn open_keyspace(&self, name: &str, _options: &KeyspaceOptions) -> Result<MemoryTable> {
         let mut rows = self.0.write();
@@ -162,20 +163,12 @@ impl Engine for Memory {
         Ok(())
     }
 
-    fn batch(&self) -> Result<MemoryBatch> {
-        Ok(MemoryBatch {
-            database: self.clone(),
-            writes: HashMap::new(),
-        })
+    fn batch(&self) -> Result<Self::Batch> {
+        Ok(Batch::new(self.clone()))
     }
 
     fn transaction(&self) -> Result<Self::Transaction> {
-        let open = || {
-            self.snapshot()
-                .map(|snapshot| (snapshot.clone(), snapshot.0.sequence))
-        };
-        let (snapshot, ticket) = self.0.log.begin(open)?;
-        Ok(Buffered::new(snapshot, ticket))
+        Buffered::begin(self, || self.snapshot())
     }
 
     fn sync(&self, _durability: Durability) -> Result<()> {
@@ -210,6 +203,16 @@ impl Engine for Memory {
     }
 }
 
+impl Applier for Memory {
+    fn log(&self) -> &Arc<CommitLog<MemoryTable>> {
+        &self.0.log
+    }
+
+    fn apply(&self, commits: &mut [Writes<MemoryTable>], _durability: Durability) -> Result<u64> {
+        self.0.commit(commits)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct MemoryTable {
     database: Memory,
@@ -218,6 +221,10 @@ pub(crate) struct MemoryTable {
 }
 
 impl Table for MemoryTable {
+    fn id(&self) -> KeyspaceId {
+        self.id
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -309,24 +316,18 @@ impl Drop for OpenSnapshot {
     }
 }
 
-impl BaseSnapshot for MemorySnapshot {
-    fn read(&self, keyspace: KeyspaceId, key: &[u8]) -> Result<Option<ByteView>> {
-        read_row(&self.0.database.0.read(), keyspace, key, self.0.sequence)
-    }
+/// A keyspace of a snapshot as a source of pages.
+struct TableRows(MemorySnapshot, KeyspaceId);
 
-    fn page(
-        &self,
-        keyspace: KeyspaceId,
-        bounds: KeyBounds<'_>,
-        reverse: bool,
-        limit: usize,
-    ) -> Result<Page> {
-        let rows = self.0.database.0.read();
-        let Some(table) = rows.tables.get(&keyspace) else {
-            return Err(Error::deleted(&keyspace.to_string()));
+impl PageSource for TableRows {
+    fn page(&self, bounds: KeyBounds<'_>, reverse: bool, limit: usize) -> Result<Page> {
+        let Self(snapshot, id) = self;
+        let rows = snapshot.0.database.0.read();
+        let Some(table) = rows.tables.get(id) else {
+            return Err(Error::deleted(&id.to_string()));
         };
         let shown = |(key, versions): (&ByteView, &Versions)| -> Option<Pair> {
-            let value = visible(versions, self.0.sequence)?;
+            let value = visible(versions, snapshot.0.sequence)?;
             Some((key.clone(), PagedValue::Read(value.clone())))
         };
         let range = table.range::<[u8], (Bound<&[u8]>, Bound<&[u8]>)>(bounds);
@@ -335,6 +336,16 @@ impl BaseSnapshot for MemorySnapshot {
             false => range.filter_map(shown).take(limit).collect(),
         };
         Ok(Page::of(rows, limit))
+    }
+
+    fn value(&self, key: &[u8]) -> Result<Option<ByteView>> {
+        self.0.read(self.1, key)
+    }
+}
+
+impl MemorySnapshot {
+    fn read(&self, id: KeyspaceId, key: &[u8]) -> Result<Option<ByteView>> {
+        read_row(&self.0.database.0.read(), id, key, self.0.sequence)
     }
 }
 
@@ -357,79 +368,7 @@ impl Reader<MemoryTable> for MemorySnapshot {
     }
 
     fn range(&self, keyspace: &MemoryTable, bounds: KeyBounds<'_>) -> Rows {
-        let source = TableSource {
-            snapshot: self.clone(),
-            keyspace: keyspace.id,
-        };
+        let source = TableRows(self.clone(), keyspace.id);
         Rows::paged(PagedRows::new(source, bounds))
-    }
-}
-
-impl Reader<MemoryTable> for Buffered<MemorySnapshot> {
-    fn sequence(&self) -> u64 {
-        Buffered::sequence(self)
-    }
-
-    fn get(&self, keyspace: &MemoryTable, key: &[u8]) -> Result<Option<ByteView>> {
-        self.read(keyspace.id, key)
-    }
-
-    fn contains_key(&self, keyspace: &MemoryTable, key: &[u8]) -> Result<bool> {
-        self.size(keyspace.id, key).map(|size| size.is_some())
-    }
-
-    fn size_of(&self, keyspace: &MemoryTable, key: &[u8]) -> Result<Option<u32>> {
-        self.size(keyspace.id, key)
-    }
-
-    fn range(&self, keyspace: &MemoryTable, bounds: KeyBounds<'_>) -> Rows {
-        Rows::paged(PagedRows::new(self.source(keyspace.id, bounds), bounds))
-    }
-}
-
-impl Writer<MemoryTable> for Buffered<MemorySnapshot> {
-    fn insert(&mut self, keyspace: &MemoryTable, key: ByteView, value: ByteView) {
-        self.write(keyspace.id, key, Some(value));
-    }
-
-    fn remove(&mut self, keyspace: &MemoryTable, key: ByteView) {
-        self.write(keyspace.id, key, None);
-    }
-
-    fn commit(self, _durability: Durability) -> Result<()> {
-        let database = self.database();
-        self.commit_with(|writes| database.0.commit(writes))
-    }
-}
-
-pub(crate) struct MemoryBatch {
-    database: Memory,
-    writes: CommitWrites,
-}
-
-impl MemoryBatch {
-    fn write(&mut self, keyspace: &MemoryTable, key: ByteView, value: Option<ByteView>) {
-        Arc::make_mut(self.writes.entry(keyspace.id).or_default()).insert(key, value);
-    }
-}
-
-impl Writer<MemoryTable> for MemoryBatch {
-    fn insert(&mut self, keyspace: &MemoryTable, key: ByteView, value: ByteView) {
-        self.write(keyspace, key, Some(value));
-    }
-
-    fn remove(&mut self, keyspace: &MemoryTable, key: ByteView) {
-        self.write(keyspace, key, None);
-    }
-
-    fn commit(self, _durability: Durability) -> Result<()> {
-        let database = self.database;
-        (database.0.log).commit(None, self.writes, |writes| database.0.commit(writes))
-    }
-}
-
-impl Buffered<MemorySnapshot> {
-    fn database(&self) -> Memory {
-        self.snapshot().0.database.clone()
     }
 }

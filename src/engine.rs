@@ -5,7 +5,9 @@ use std::ops::Bound;
 
 use byteview::ByteView;
 
+use crate::buffered::KeyspaceId;
 use crate::config::{Durability, KeyspaceOptions, Strengths};
+use crate::database::Shared;
 use crate::error::Result;
 use crate::read::Rows;
 
@@ -42,6 +44,7 @@ pub(crate) trait Engine: Clone + Send + Sync + 'static {
 
 /// One keyspace, read at its latest rows.
 pub(crate) trait Table: Clone + Send + Sync + 'static {
+    fn id(&self) -> KeyspaceId;
     fn name(&self) -> &str;
     fn get(&self, key: &[u8]) -> Result<Option<ByteView>>;
     fn contains_key(&self, key: &[u8]) -> Result<bool>;
@@ -72,9 +75,10 @@ pub(crate) trait Reader<K>: Send + Sync {
 
 /// Collected writes that are applied together or not at all.
 pub(crate) trait Writer<K>: Send {
-    fn insert(&mut self, keyspace: &K, key: ByteView, value: ByteView);
-    fn remove(&mut self, keyspace: &K, key: ByteView);
-    fn commit(self, durability: Durability) -> Result<()>;
+    /// Sets the value of a key, or removes its row with `None`.
+    fn write(&mut self, keyspace: &K, key: ByteView, value: Option<ByteView>);
+    /// `owner` is told of each commit that the database runs.
+    fn commit(self, durability: Durability, owner: &Shared) -> Result<()>;
 }
 
 /// Declares an enum with one variant per adapter, each holding that adapter's type.
