@@ -3,13 +3,21 @@
 
 use std::collections::VecDeque;
 use std::ops::Bound;
+use std::sync::Arc;
 
 use byteview::ByteView;
 
 use crate::engine::KeyBounds;
-use crate::error::Result;
+use crate::error::{Error, ErrorKind, Result};
 
-pub(crate) type Pair = (ByteView, ByteView);
+pub(crate) type Pair = (ByteView, PagedValue);
+
+/// The value of a row in a page, or only its length when it is long and nobody asked for it.
+pub(crate) enum PagedValue {
+    Read(ByteView),
+    #[allow(dead_code)]
+    Late(u32),
+}
 
 /// Rows of the first page. Later pages double up to [`LAST_PAGE`], so short reads stay cheap.
 const FIRST_PAGE: usize = 16;
@@ -35,14 +43,33 @@ impl Page {
 }
 
 /// One fixed state that answers pages. Later commits must not change its answers.
-pub(crate) trait PageSource: Send {
+pub(crate) trait PageSource: Send + Sync {
     /// Up to about `limit` rows within `bounds`, from the upper end when `reverse` is set.
     fn page(&self, bounds: KeyBounds<'_>, reverse: bool, limit: usize) -> Result<Page>;
+
+    /// The value of a row that a page gave without it.
+    fn value(&self, key: &[u8]) -> Result<Option<ByteView>>;
+}
+
+/// A row that reads its value when a caller asks for it, from the state of its range.
+pub(crate) struct LateRow {
+    pub(crate) key: ByteView,
+    pub(crate) size: u32,
+    source: Arc<dyn PageSource>,
+}
+
+impl LateRow {
+    pub(crate) fn value(&self) -> Result<ByteView> {
+        self.source.value(&self.key)?.ok_or_else(|| {
+            let message = "a row has a length but no value";
+            Error::new(ErrorKind::Damaged, message)
+        })
+    }
 }
 
 /// Reads a range page by page from either end.
 pub(crate) struct PagedRows {
-    source: Box<dyn PageSource>,
+    source: Arc<dyn PageSource>,
     start: Bound<ByteView>,
     end: Bound<ByteView>,
     front: VecDeque<Pair>,
@@ -55,7 +82,7 @@ pub(crate) struct PagedRows {
 impl PagedRows {
     pub(crate) fn new(source: impl PageSource + 'static, bounds: KeyBounds<'_>) -> Self {
         Self {
-            source: Box::new(source),
+            source: Arc::new(source),
             start: bounds.0.map(ByteView::from),
             end: bounds.1.map(ByteView::from),
             front: VecDeque::new(),
@@ -63,6 +90,11 @@ impl PagedRows {
             limit: FIRST_PAGE,
             met: false,
         }
+    }
+
+    pub(crate) fn late(&self, key: ByteView, size: u32) -> LateRow {
+        let source = Arc::clone(&self.source);
+        LateRow { key, size, source }
     }
 
     fn fill(&mut self, reverse: bool) -> Result<()> {

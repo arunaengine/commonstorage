@@ -10,7 +10,7 @@ use byteview::ByteView;
 
 use crate::engine::KeyBounds;
 use crate::error::{Error, Result};
-use crate::paged::{Page, PageSource, Pair};
+use crate::paged::{Page, PageSource, PagedValue, Pair};
 use crate::read::value_size;
 
 /// Number of a keyspace, never used again after the keyspace is deleted.
@@ -47,6 +47,10 @@ pub(crate) struct TableSource<S> {
 impl<S: BaseSnapshot> PageSource for TableSource<S> {
     fn page(&self, bounds: KeyBounds<'_>, reverse: bool, limit: usize) -> Result<Page> {
         self.snapshot.page(self.keyspace, bounds, reverse, limit)
+    }
+
+    fn value(&self, key: &[u8]) -> Result<Option<ByteView>> {
+        self.snapshot.read(self.keyspace, key)
     }
 }
 
@@ -158,10 +162,10 @@ impl<S: BaseSnapshot> PageSource for Overlay<S> {
             (Some(next), false) => (bounds.0, Bound::Included(&**next)),
             (None, _) => bounds,
         };
-        let mut rows: BTreeMap<ByteView, ByteView> = page.rows.into_iter().collect();
+        let mut rows: BTreeMap<ByteView, PagedValue> = page.rows.into_iter().collect();
         for (key, value) in self.writes.range::<[u8], _>(covered) {
             match value {
-                Some(value) => rows.insert(key.clone(), value.clone()),
+                Some(value) => rows.insert(key.clone(), PagedValue::Read(value.clone())),
                 None => rows.remove(key),
             };
         }
@@ -173,6 +177,11 @@ impl<S: BaseSnapshot> PageSource for Overlay<S> {
             rows,
             next: page.next,
         })
+    }
+
+    /// Only rows of the snapshot come without their value.
+    fn value(&self, key: &[u8]) -> Result<Option<ByteView>> {
+        self.base.value(key)
     }
 }
 

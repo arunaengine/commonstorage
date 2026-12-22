@@ -10,7 +10,7 @@ use crate::error::{Error, Result};
 #[cfg(feature = "fjall")]
 use crate::fjall::read_row;
 use crate::keyspace::Keyspace;
-use crate::paged::PagedRows;
+use crate::paged::{LateRow, PagedRows, PagedValue, Pair};
 
 /// Reads that a snapshot and a write transaction have in common.
 pub trait Readable {
@@ -223,7 +223,7 @@ impl Iterator for Rows {
         match &mut self.0 {
             #[cfg(feature = "fjall")]
             RowSource::Fjall(rows) => rows.next().map(|row| Row::from_read(read_row(row))),
-            RowSource::Paged(rows) => rows.next().map(Row::from_read),
+            RowSource::Paged(rows) => rows.next().map(|row| Row::from_page(row, rows)),
             RowSource::Failed(error) => error.take().map(|error| Row(RowData::Failed(error))),
         }
     }
@@ -235,7 +235,7 @@ impl DoubleEndedIterator for Rows {
         match &mut self.0 {
             #[cfg(feature = "fjall")]
             RowSource::Fjall(rows) => rows.next_back().map(|row| Row::from_read(read_row(row))),
-            RowSource::Paged(rows) => rows.next_back().map(Row::from_read),
+            RowSource::Paged(rows) => rows.next_back().map(|row| Row::from_page(row, rows)),
             RowSource::Failed(error) => error.take().map(|error| Row(RowData::Failed(error))),
         }
     }
@@ -247,6 +247,7 @@ pub struct Row(RowData);
 
 enum RowData {
     Pair(ByteView, ByteView),
+    Late(Box<LateRow>),
     Failed(Error),
 }
 
@@ -259,10 +260,22 @@ impl Row {
         })
     }
 
+    /// Takes a row of a page, whose value may still wait to be read.
+    fn from_page(row: Result<Pair>, rows: &PagedRows) -> Self {
+        Self::from_read(match row {
+            Ok((key, PagedValue::Late(size))) => {
+                return Self(RowData::Late(Box::new(rows.late(key, size))));
+            }
+            Ok((key, PagedValue::Read(value))) => Ok((key, value)),
+            Err(error) => Err(error),
+        })
+    }
+
     #[inline]
     pub fn key(self) -> Result<ByteView> {
         match self.0 {
             RowData::Pair(key, _) => Ok(key),
+            RowData::Late(row) => Ok(row.key),
             RowData::Failed(error) => Err(error),
         }
     }
@@ -271,6 +284,7 @@ impl Row {
     pub fn value(self) -> Result<ByteView> {
         match self.0 {
             RowData::Pair(_, value) => Ok(value),
+            RowData::Late(row) => row.value(),
             RowData::Failed(error) => Err(error),
         }
     }
@@ -280,6 +294,7 @@ impl Row {
     pub fn into_inner(self) -> Result<(ByteView, ByteView)> {
         match self.0 {
             RowData::Pair(key, value) => Ok((key, value)),
+            RowData::Late(row) => row.value().map(|value| (row.key, value)),
             RowData::Failed(error) => Err(error),
         }
     }
@@ -288,6 +303,7 @@ impl Row {
     pub fn size(self) -> Result<u32> {
         match self.0 {
             RowData::Pair(_, value) => Ok(value_size(&value)),
+            RowData::Late(row) => Ok(row.size),
             RowData::Failed(error) => Err(error),
         }
     }

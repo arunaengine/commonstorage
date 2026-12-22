@@ -11,7 +11,7 @@ use crate::buffered::{BaseSnapshot, Buffered, CommitLog, CommitWrites, KeyspaceI
 use crate::config::{Durability, KeyspaceOptions, Strengths};
 use crate::engine::{Engine, KeyBounds, Reader, Table, Writer};
 use crate::error::{Error, Result};
-use crate::paged::{Page, PagedRows, Pair};
+use crate::paged::{Page, PagedRows, PagedValue, Pair};
 use crate::read::{Rows, value_size};
 
 /// A database in memory. Its rows end with its last handle.
@@ -326,7 +326,8 @@ impl BaseSnapshot for MemorySnapshot {
             return Err(Error::deleted(&keyspace.to_string()));
         };
         let shown = |(key, versions): (&ByteView, &Versions)| -> Option<Pair> {
-            visible(versions, self.0.sequence).map(|value| (key.clone(), value.clone()))
+            let value = visible(versions, self.0.sequence)?;
+            Some((key.clone(), PagedValue::Read(value.clone())))
         };
         let range = table.range::<[u8], (Bound<&[u8]>, Bound<&[u8]>)>(bounds);
         let rows = match reverse {
