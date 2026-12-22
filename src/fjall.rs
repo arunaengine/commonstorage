@@ -237,7 +237,8 @@ impl Table for FjallTable {
     }
 
     fn range(&self, bounds: KeyBounds<'_>) -> Rows {
-        Rows::fjall(self.rows.range::<&[u8], _>(bounds))
+        let rows = self.rows.range::<&[u8], _>(bounds);
+        Rows::fjall(rows, self.database.clone())
     }
 
     /// Fjall drops the tables on disk at once, so earlier commits are synced before. It keeps
@@ -364,7 +365,8 @@ fn read_value(
 }
 
 fn read_range(reader: &impl fjall::Readable, keyspace: &FjallTable, bounds: KeyBounds<'_>) -> Rows {
-    Rows::fjall(reader.range::<&[u8], _>(&keyspace.rows, bounds))
+    let rows = reader.range::<&[u8], _>(&keyspace.rows, bounds);
+    Rows::fjall(rows, keyspace.database.clone())
 }
 
 impl Writer<FjallTable> for FjallTransaction {

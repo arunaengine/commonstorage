@@ -98,6 +98,7 @@ contract! {
         durability::idle_sync_skipped,
         durability::torn_log_prefix,
         failures::second_open_locked,
+        failures::range_holds_folder,
         failures::reopen_accepts_writes,
         failures::failed_commit_survives,
         failures::missing_not_created,

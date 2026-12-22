@@ -102,6 +102,25 @@ pub fn second_open_locked(place: &Place) {
     place.open();
 }
 
+/// An open range still reads files of its database, so the folder is not free before it ends.
+pub fn range_holds_folder(place: &Place) {
+    let database = place.open();
+    let table = rows(&database, "rows");
+    for number in 0..300_u32 {
+        table.insert(number.to_be_bytes(), "old").unwrap();
+    }
+    table.flush().unwrap();
+    let mut range = table.iter();
+    range.next().unwrap().key().unwrap();
+    table.clear().unwrap();
+    table.compact().unwrap();
+    drop((table, database));
+    let error = place.open_with(OpenOptions::new()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Locked);
+    assert_eq!(collect(range).len(), 299);
+    assert!(rows(&place.open(), "rows").is_empty().unwrap());
+}
+
 pub fn reopen_accepts_writes(place: &Place) {
     let database = place.open();
     rows(&database, "rows").insert("before", "row").unwrap();
