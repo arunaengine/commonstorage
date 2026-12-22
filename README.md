@@ -140,6 +140,11 @@ The adapter works around what it can. These cases remain:
 - A database with more than 1,000 keyspaces can hang when it is opened.
 - If about 1,000 commits go over the buffer limit of a keyspace during one long flush, Fjall's threads can end up waiting
   for each other, and no write ends any more. The adapter asks for at least four threads, so that this is unlikely.
+- Fjall keeps all versions of a key in one table. If a key is replaced so often with very large values while a snapshot is
+  open that they take about 100 GiB, Fjall may merge that table no more, and commits to the keyspace can wait forever.
+- A merge that would write more than 4 GiB of index into one table panics, in a thread of Fjall or in one that commits.
+  Fjall takes no more writes then, and the merge can come back after the database is reopened. That takes several hundred
+  thousand keys of about 8 KiB that compress well, with small values.
 
 ## Hints
 
