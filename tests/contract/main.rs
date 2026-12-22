@@ -115,6 +115,7 @@ contract! {
         groups::groups_cause_conflicts,
         groups::failure_reaches_members,
         groups::panic_frees_waiters,
+        groups::panic_before_turn,
         groups::sums_never_change,
         failures::failed_commit_refuses,
         failures::failed_sync_refuses,

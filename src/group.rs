@@ -216,10 +216,11 @@ impl<C> GroupState<C> {
         let slow = slow.into_iter().flatten().min();
         // Quick commits take a free lead before a sleeping thread wakes, and those that wait join
         // them. Others would never get it that way, so then the lead goes to the oldest caller.
-        self.leading = slow.is_some();
+        self.leading = false;
         let next = quick.into_iter().chain(slow).min()?;
         let place = self.places.get_mut(&next)?;
-        if self.leading {
+        if slow.is_some() {
+            self.leading = true;
             place.turn = Turn::Leads;
         }
         Some(place.thread.clone())
@@ -263,7 +264,11 @@ impl<C> Drop for Answers<'_, C> {
             }
         }
         if panicked {
+            // Its own commit may still wait for a later turn, and nobody would answer it.
             state.places.remove(&self.leader);
+            for queue in &mut state.queues {
+                queue.retain(|member| member.ticket != self.leader);
+            }
         }
         drop(state);
         for thread in woken {

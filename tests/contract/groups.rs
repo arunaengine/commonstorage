@@ -2,6 +2,7 @@
 //! Commits that wait at the same time share one sync, and each keeps its own outcome.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use commonstorage::{
@@ -19,11 +20,7 @@ fn together(database: &Database, commits: Vec<Commit<'_>>) -> Vec<Option<Result<
         let waiting = database.hold_commits(|| {
             let start = |(number, commit)| {
                 let thread = scope.spawn(commit);
-                let deadline = Instant::now() + Duration::from_secs(60);
-                while database.waiting_commits() <= number {
-                    assert!(Instant::now() < deadline, "commit {number} never waited");
-                    std::thread::yield_now();
-                }
+                await_commits(database, number + 1);
                 thread
             };
             commits
@@ -37,6 +34,14 @@ fn together(database: &Database, commits: Vec<Commit<'_>>) -> Vec<Option<Result<
             .map(|thread| thread.join().ok())
             .collect()
     })
+}
+
+fn await_commits(database: &Database, count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while database.waiting_commits() < count {
+        assert!(Instant::now() < deadline, "commit {count} never waited");
+        std::thread::yield_now();
+    }
 }
 
 fn batch(database: &Database, table: &Keyspace, key: &str, value: &str) -> WriteBatch {
@@ -293,6 +298,35 @@ pub fn synced_before_visible(place: &Place) {
             }
         });
     }
+}
+
+/// A leader that panics while it commits for others takes its own waiting commit with it.
+pub fn panic_before_turn(place: &Place) {
+    let database = place.open();
+    let table = rows(&database, "rows");
+    let injected = Error::from(std::io::Error::other("injected by the test"));
+    database.fail_next(Failure::Panic, injected);
+    let (ended_tx, ended) = mpsc::channel();
+    // The first one leads and commits for the second one before its own turn.
+    let durabilities = [Durability::SyncAll, Durability::Buffer, Durability::SyncAll];
+    database.hold_commits(|| {
+        for (number, durability) in durabilities.into_iter().enumerate() {
+            let mut batch = database.batch().durability(durability);
+            batch.insert(&table, number.to_string(), "row");
+            let ended_tx = ended_tx.clone();
+            // Not joined, since a thread that hangs must fail the test and not hold it.
+            std::thread::spawn(move || ended_tx.send(batch.commit()));
+            await_commits(&database, number + 1);
+        }
+    });
+    drop(ended_tx);
+    let next = || ended.recv_timeout(Duration::from_secs(20));
+    for _ in 0..2 {
+        assert!(next().expect("a commit waits for ever").is_err());
+    }
+    assert!(matches!(next(), Err(mpsc::RecvTimeoutError::Disconnected)));
+    let refused = table.insert("later", "row").unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Refused);
 }
 
 /// Money moves between accounts in two keyspaces while others read, flush and compact. No
