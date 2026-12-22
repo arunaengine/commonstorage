@@ -384,6 +384,31 @@ fn waiting_commits_numbered() {
     );
 }
 
+/// Commits that fail leave it to the next one to begin the log again.
+#[test]
+fn failures_use_nothing() {
+    let place = Place::new();
+    let adapter = Sqlite::open(place.0.path(), &OpenOptions::new()).unwrap();
+    let table = table(&adapter);
+    let put = |number| put(&adapter, &table, number, vec![1]);
+    put(0).unwrap();
+    adapter.trim_journal().unwrap();
+    let on_writer = |sql| {
+        let turn = adapter.0.journal.writer().unwrap();
+        turn.connection().execute_batch(sql).unwrap();
+    };
+    on_writer(
+        "CREATE TEMP TRIGGER full BEFORE UPDATE ON database
+         BEGIN SELECT RAISE(ABORT, 'injected by the test'); END",
+    );
+    assert!((0..100).all(|number| put(number).is_err()));
+    on_writer("DROP TRIGGER full");
+    put(1).unwrap();
+    let (numbers, sequence) = (&adapter.0.journal.numbers, adapter.sequence().unwrap());
+    let stored = adapter.0.pool.read(numbers, read_sequence).unwrap();
+    assert_eq!(stored, sequence, "readers wait for a commit that syncs");
+}
+
 /// Nobody has to ask for the space of a cleared keyspace, and older snapshots keep its rows.
 #[test]
 fn free_space_returns() {

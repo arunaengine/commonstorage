@@ -29,6 +29,19 @@ pub(crate) struct Numbers {
     numbered: AtomicBool,
     /// Whether the next commits have to store their number.
     wanted: AtomicBool,
+    /// Whether the log is being copied, so that each commit may be the first after it.
+    copying: AtomicBool,
+}
+
+/// A running copy of the log.
+pub(crate) struct Copying<'a>(&'a Numbers);
+
+impl Drop for Copying<'_> {
+    fn drop(&mut self) {
+        // A commit that finds no copy running any more has to find the wish.
+        self.0.wanted.store(true, Ordering::SeqCst);
+        self.0.copying.store(false, Ordering::SeqCst);
+    }
 }
 
 /// The number of a commit.
@@ -52,13 +65,15 @@ impl Numbers {
             numbered: AtomicBool::new(false),
             // The first commit begins the log.
             wanted: AtomicBool::new(true),
+            copying: AtomicBool::new(false),
         }
     }
 
-    /// Has to be called before the log is copied. The first commit after a full copy begins the
-    /// log again and syncs its start, so it must not pass as quick.
-    pub(crate) fn expect_sync(&self) {
-        self.wanted.store(true, Ordering::SeqCst);
+    /// Has to live while the log is copied, one at a time. The first commit after a full copy
+    /// begins the log again and syncs its start, so it must not pass as quick.
+    pub(crate) fn expect_sync(&self) -> Copying<'_> {
+        self.copying.store(true, Ordering::SeqCst);
+        Copying(self)
     }
 
     /// The number of the last visible commit, or `None` while only the file can tell it.
@@ -163,12 +178,18 @@ pub(crate) fn next_number(last: u64, count: u64) -> u64 {
 impl Numbering {
     /// Whether the commit that is about to end may leave a bound.
     pub(crate) fn takes_bound(&mut self, numbers: &Numbers) -> bool {
+        if numbers.copying.load(Ordering::SeqCst) {
+            return false;
+        }
         if numbers.wanted.swap(false, Ordering::SeqCst) {
             self.0 = NUMBERED;
         }
-        let free = self.0 == 0;
+        self.0 == 0
+    }
+
+    /// Counts a commit that was asked about and has not failed.
+    pub(crate) fn count(&mut self) {
         self.0 = self.0.saturating_sub(1);
-        free
     }
 }
 
@@ -225,6 +246,7 @@ mod tests {
             let stored = !numbering.takes_bound(&numbers);
             let number = Number { sequence, stored };
             numbers.show(number, || Ok(())).unwrap();
+            numbering.count();
             stored
         };
         let mut numbered = || (0..200).take_while(|_| commit()).count();
@@ -246,7 +268,9 @@ mod tests {
         assert_eq!(numbers.last(), Some(last + 2));
         let mut numbered = || (0..200).take_while(|_| commit()).count();
         assert_eq!(numbered(), NUMBERED as usize - 1);
-        numbers.expect_sync();
+        let copying = numbers.expect_sync();
+        assert_eq!(numbered(), 200, "each may be the first after the copy");
+        drop(copying);
         assert_eq!(numbered(), NUMBERED as usize);
         let state = numbers.of_state(|| Ok(()), || panic!("nothing was committed meanwhile"));
         assert_eq!(state.unwrap(), numbers.last().unwrap());

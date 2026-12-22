@@ -129,6 +129,9 @@ impl<'a> WriterTurn<'a> {
         }
         self.writer.sequence = sequence;
         self.writer.stored = in_file;
+        if quick {
+            self.writer.numbering.count();
+        }
         self.note_length();
         if self.journal.check().is_err() {
             // The log may have a hole before this commit, which ends it for a recovery.
