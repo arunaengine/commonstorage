@@ -256,6 +256,45 @@ pub fn panic_frees_waiters(place: &Place) {
     );
 }
 
+/// Nobody sees a commit before its sync is done, whether it commits alone or with others.
+pub fn synced_before_visible(place: &Place) {
+    let database = place.open();
+    let table = rows(&database, "rows");
+    table.insert("key", "row").unwrap();
+    let started = Instant::now();
+    database.sync(Durability::SyncAll).unwrap();
+    let sync = started.elapsed();
+    assert!(
+        sync >= Duration::from_millis(50),
+        "the disk is too fast: {sync:?}"
+    );
+    for count in [1, 5] {
+        let commit = |number: u32| -> Commit<'_> {
+            let batch = batch(&database, &table, &format!("{count} {number}"), "row");
+            Box::new(|| batch.commit())
+        };
+        let commits = (0..count).map(commit).collect();
+        let (prefix, done) = (format!("{count} "), AtomicBool::new(false));
+        let seen = |rows: &dyn Fn() -> usize| {
+            let started = Instant::now();
+            while rows() == 0 && !done.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            started.elapsed()
+        };
+        std::thread::scope(|scope| {
+            let latest = scope.spawn(|| seen(&|| table.prefix(&prefix).count()));
+            let snapshot = || database.snapshot().prefix(&table, &prefix).count();
+            let snapshot = scope.spawn(move || seen(&snapshot));
+            assert!(all_stored(&together(&database, commits)));
+            done.store(true, Ordering::Release);
+            for seen in [latest, snapshot].map(|look| look.join().unwrap()) {
+                assert!(seen >= sync / 2, "visible after {seen:?} of {sync:?}");
+            }
+        });
+    }
+}
+
 /// Money moves between accounts in two keyspaces while others read, flush and compact. No
 /// snapshot, and no reopened database, ever shows another sum.
 pub fn sums_never_change(place: &Place) {

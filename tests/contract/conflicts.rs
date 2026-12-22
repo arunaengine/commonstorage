@@ -218,6 +218,21 @@ pub fn read_only_commits(place: &Place) {
     transaction.commit().unwrap();
 }
 
+/// Upkeep changes no row, so a transaction that has read all of them still commits.
+pub fn upkeep_spares_transactions(place: &Place) {
+    let database = place.open();
+    let table = rows(&database, "rows");
+    table.insert("key", "row").unwrap();
+    let mut transaction = database.transaction().unwrap();
+    assert_eq!(transaction.iter(&table).count(), 1);
+    transaction.insert(&table, "count", "1");
+    table.release_journal().unwrap();
+    table.flush().unwrap();
+    table.compact().unwrap();
+    database.trim_journal().unwrap();
+    transaction.commit().unwrap();
+}
+
 /// Updating a row to the value it has writes nothing.
 pub fn same_value_unwritten(place: &Place) {
     let database = place.open();

@@ -12,9 +12,14 @@ mod order;
 mod snapshots;
 mod support;
 
-/// Declares each listed test once per adapter; `durable` tests need rows that outlive a handle.
+/// Declares each listed test once per adapter; `durable` tests need rows that outlive a handle,
+/// and `slow` ones a slow disk.
 macro_rules! contract {
-    (all: [$($module:ident::$all:ident),* $(,)?], durable: [$($part:ident::$durable:ident),* $(,)?]) => {
+    (
+        all: [$($module:ident::$all:ident),* $(,)?],
+        durable: [$($part:ident::$durable:ident),* $(,)?],
+        slow: [$($place:ident::$slow:ident),* $(,)?]
+    ) => {
         mod memory {
             $(#[test]
             fn $all() {
@@ -31,6 +36,11 @@ macro_rules! contract {
             fn $durable() {
                 crate::$part::$durable(&crate::support::Place::new(commonstorage::DatabaseKind::Fjall));
             })*
+            $(#[test]
+            #[ignore = "needs a disk whose syncs take 50 milliseconds or more"]
+            fn $slow() {
+                crate::$place::$slow(&crate::support::Place::new(commonstorage::DatabaseKind::Fjall));
+            })*
         }
         #[cfg(feature = "sqlite")]
         mod sqlite {
@@ -41,6 +51,11 @@ macro_rules! contract {
             $(#[test]
             fn $durable() {
                 crate::$part::$durable(&crate::support::Place::new(commonstorage::DatabaseKind::Sqlite));
+            })*
+            $(#[test]
+            #[ignore = "needs a disk whose syncs take 50 milliseconds or more"]
+            fn $slow() {
+                crate::$place::$slow(&crate::support::Place::new(commonstorage::DatabaseKind::Sqlite));
             })*
         }
     };
@@ -87,6 +102,7 @@ contract! {
         conflicts::keyspaces_stay_apart,
         conflicts::rollback_leaves_nothing,
         conflicts::read_only_commits,
+        conflicts::upkeep_spares_transactions,
         conflicts::same_value_unwritten,
         conflicts::counter_loses_nothing,
         conflicts::write_skew_fails,
@@ -124,5 +140,8 @@ contract! {
         failures::hints_never_fail,
         failures::large_hints_ignored,
         failures::damage_is_reported,
+    ],
+    slow: [
+        groups::synced_before_visible,
     ]
 }

@@ -68,9 +68,8 @@ The words below bind every adapter. A caller may rely on them and on nothing els
 - `clear` removes every row of a keyspace at once and takes its place in the order of commits with `Buffer`. Snapshots
   and transactions opened before keep the rows. No transaction conflicts with it. A power loss before the next sync may
   leave a part of the rows, so clear only what can be built again.
-- `compact`, `flush`, `release_journal` and `trim_journal` change no row and may run at any time. A transaction that
-  read a whole keyspace may conflict with them and is then run again like after any conflict. `compact` works on
-  at least the one keyspace.
+- `compact`, `flush`, `release_journal` and `trim_journal` change no row and may run at any time. No transaction
+  conflicts with them. `compact` works on at least the one keyspace.
 - `disk_bytes`, `journal_bytes` and `buffer_bytes` are cheap enough to be asked before every commit. The first two may
   wait for a commit that is being written to disk.
 
@@ -86,8 +85,8 @@ The words below bind every adapter. A caller may rely on them and on nothing els
 - A transaction without writes always commits.
 - Batches count as writes in this check. A database opened with `transactions(false)` skips the bookkeeping and
   refuses to start a transaction.
-- An open transaction holds back no other writer. Starting one may wait for a commit that is being written to disk,
-  and so may starting a batch while transactions are on.
+- An open transaction holds back no other writer. Neither starting one nor starting a batch waits for a commit that is
+  being written to disk.
 - Several threads may read in one transaction at the same time. It ends without a change when its last handle drops.
 
 ## Durability
@@ -100,6 +99,9 @@ The words below bind every adapter. A caller may rely on them and on nothing els
 
 - After a power loss the database holds all commits up to some point of their order and none after it, or opening it
   fails with `Damaged`. No commit is ever there in part. `clear` is the one exception.
+- Commits with `SyncData` or `SyncAll` that wait at the same time share one sync, and nobody waits for more to come.
+  Each keeps its own outcome: the conflict of one leaves the others alone, and a sync that fails is reported to all.
+  Commits with `Buffer` do not join them.
 - `Database::sync` brings every commit that was visible when it was called to the given durability. Callers that wait
   at the same time share one sync, and a sync that has nothing to do is skipped. A sync to `Buffer` always asks the
   database, so it tells whether writes are possible. It may wait for a sync that is running.
