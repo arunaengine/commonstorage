@@ -3,8 +3,8 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering, fence};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock, RwLockWriteGuard};
 use std::time::Duration;
 
 use byteview::ByteView;
@@ -60,14 +60,18 @@ struct Open {
 /// Which state new snapshots show. Upkeep can publish a number above that of a commit that is
 /// being written, and a snapshot with such a number would gain its rows later.
 struct States {
-    /// The state before the change that runs now. The highest number of all while none runs.
-    before: AtomicU64,
+    shown: RwLock<Shown>,
+    /// Bytes that were written since the pin was renewed.
+    pinned: AtomicU64,
+}
+
+struct Shown {
+    /// The state before the change that runs now.
+    before: Option<u64>,
     /// Keeps the rows of its own state and of all later ones from being merged away, so that one
     /// serves many snapshots. Only a caller with the lead renews it, so it is never newer than a
     /// state that a reader can still ask for.
-    pin: RwLock<Arc<fjall::Snapshot>>,
-    /// Bytes that were written since the pin was renewed.
-    pinned: AtomicU64,
+    pin: Arc<fjall::Snapshot>,
 }
 
 /// Lets new snapshots see the finished commit, also when it panicked.
@@ -75,7 +79,13 @@ struct Written<'a>(&'a States);
 
 impl Drop for Written<'_> {
     fn drop(&mut self) {
-        self.0.before.store(u64::MAX, Ordering::Release);
+        self.0.lock().before = None;
+    }
+}
+
+impl States {
+    fn lock(&self) -> RwLockWriteGuard<'_, Shown> {
+        self.shown.write().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -98,8 +108,10 @@ impl Fjall {
         }
         let database = builder.open().map_err(named_error)?;
         let states = States {
-            before: AtomicU64::new(u64::MAX),
-            pin: RwLock::new(Arc::new(database.snapshot())),
+            shown: RwLock::new(Shown {
+                before: None,
+                pin: Arc::new(database.snapshot()),
+            }),
             pinned: AtomicU64::new(0),
         };
         Ok(Self(Arc::new(Open {
@@ -140,17 +152,33 @@ impl Fjall {
     /// Runs a change for the caller that has the lead and hides it from new snapshots until it is
     /// done. `change` gets the least number that it can have, which no state without it exceeds.
     fn change<T>(&self, change: impl FnOnce(u64) -> Result<T>) -> Result<T> {
-        let before = self.inner().visible_seqno();
-        self.0.states.before.store(before, Ordering::Release);
-        let _written = Written(&self.0.states);
-        // Upkeep takes numbers from the same counter at any time. A reader that has not seen the
-        // store has read its number before this fence, so the counter is not below it.
-        fence(Ordering::SeqCst);
-        change(self.inner().seqno())
+        let states = &self.0.states;
+        // Read with the lock held, so that no reader gets a higher number and then this one.
+        let mut shown = states.lock();
+        shown.before = Some(self.inner().visible_seqno());
+        #[cfg(test)]
+        pause("before");
+        drop(shown);
+        let _written = Written(states);
+        // A state chosen until now was visible, and one chosen until the end is the state before.
+        // Neither is above the counter, so `least` is not below any state without this change.
+        let least = self.inner().seqno();
+        #[cfg(test)]
+        pause("least");
+        change(least)
     }
 
-    fn pin(&self) -> Arc<fjall::Snapshot> {
-        Arc::clone(&(self.0.states.pin.read()).unwrap_or_else(PoisonError::into_inner))
+    /// The state that a new snapshot shows. No change begins or ends while it is chosen.
+    fn state(&self) -> FjallSnapshot {
+        let shown = self.0.states.shown.read();
+        let shown = shown.unwrap_or_else(PoisonError::into_inner);
+        let visible = self.inner().visible_seqno();
+        #[cfg(test)]
+        pause("visible");
+        FjallSnapshot {
+            pin: Arc::clone(&shown.pin),
+            sequence: shown.before.unwrap_or(visible),
+        }
     }
 
     /// Lets compactions drop the rows that only states before the present one hold. The caller
@@ -159,10 +187,8 @@ impl Fjall {
         let states = &self.0.states;
         let pin = Arc::new(self.inner().snapshot());
         states.pinned.store(0, Ordering::Relaxed);
-        let mut current = states.pin.write().unwrap_or_else(PoisonError::into_inner);
-        // Closing the old one can take a while.
-        let old = std::mem::replace(&mut *current, pin);
-        drop(current);
+        // Closing the old one can take a while, so the lock ends before.
+        let old = std::mem::replace(&mut states.lock().pin, pin);
         drop(old);
     }
 }
@@ -200,18 +226,11 @@ impl Engine for Fjall {
     }
 
     fn snapshot(&self) -> Result<FjallSnapshot> {
-        // In this order the pin is not newer than the state.
-        let pin = self.pin();
-        let sequence = self.sequence()?;
-        Ok(FjallSnapshot { pin, sequence })
+        Ok(self.state())
     }
 
     fn sequence(&self) -> Result<u64> {
-        let visible = self.inner().visible_seqno();
-        // Pairs with the one of a change. A change with a number below the visible one took it
-        // after its store, which is seen here then unless the change is finished.
-        fence(Ordering::SeqCst);
-        Ok(visible.min(self.0.states.before.load(Ordering::Acquire)))
+        Ok(self.state().sequence)
     }
 
     fn raise_sequence(&self, least: u64) -> Result<()> {
@@ -398,7 +417,7 @@ impl Table for FjallTable {
     }
 
     fn range(&self, bounds: KeyBounds<'_>) -> Rows {
-        self.rows_at(u64::MAX, self.database.pin(), bounds)
+        self.rows_at(u64::MAX, self.database.state().pin, bounds)
     }
 
     /// Fjall drops the tables on disk at once, so earlier commits are synced before. It keeps
@@ -599,13 +618,32 @@ fn io_error(kind: std::io::ErrorKind, error: fjall::Error) -> Error {
 }
 
 #[cfg(test)]
+type Pause = (&'static str, Box<dyn FnOnce()>);
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once when this thread comes to the named place, where others could come in between.
+    static PAUSE: std::cell::RefCell<Option<Pause>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn pause(place: &str) {
+    if PAUSE.with_borrow(|pause| pause.as_ref().is_some_and(|(at, _)| *at == place))
+        && let Some((_, hook)) = PAUSE.take()
+    {
+        hook();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::path::Path;
-    use std::sync::Arc;
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
 
     use crate::buffered::Applier;
     use crate::engine::{AnyKeyspace, Engine, Writer};
-    use crate::fjall::{FLUSH_POLL, Fjall, FjallTable, PINNED_BYTES};
+    use crate::fjall::{FLUSH_POLL, Fjall, FjallTable, PAUSE, PINNED_BYTES};
     use crate::{
         Database, DatabaseKind, Durability, Keyspace, KeyspaceOptions, OpenOptions, Readable,
     };
@@ -654,19 +692,19 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let (database, table) = open(folder.path());
         let fjall: &Fjall = &adapter(&database, &table).database;
-        let first = fjall.pin();
+        let first = fjall.state().pin;
         table.insert("key", vec![7; PINNED_BYTES as usize]).unwrap();
-        assert!(Arc::ptr_eq(&first, &fjall.pin()));
+        assert!(Arc::ptr_eq(&first, &fjall.state().pin));
         table.insert("key", "row").unwrap();
-        let second = fjall.pin();
+        let second = fjall.state().pin;
         assert!(second.seqno() > first.seqno());
         for _ in 0..100 {
             table.insert("key", "row").unwrap();
         }
-        let third = fjall.pin();
+        let third = fjall.state().pin;
         assert!(third.seqno() > second.seqno());
         table.flush().unwrap();
-        assert!(fjall.pin().seqno() > third.seqno());
+        assert!(fjall.state().pin.seqno() > third.seqno());
     }
 
     /// Upkeep can publish a number above a commit that is being written, also before that takes
@@ -678,12 +716,9 @@ mod tests {
         let fjall: &Fjall = &adapter(&database, &table).database;
         table.insert("key", "old").unwrap();
         let before = fjall.sequence().unwrap();
-        let supervisor = &fjall.inner().supervisor;
-        // Stands for a flush that ends now.
-        let publish = || supervisor.snapshot_tracker.set(supervisor.seqno.next() + 1);
         let _lead = fjall.0.log.lead();
         let least = fjall.change(|least| {
-            publish();
+            end_flush(fjall);
             let snapshot = database.snapshot();
             assert_eq!(snapshot.sequence(), before);
             assert_eq!(fjall.sequence()?, before);
@@ -691,7 +726,7 @@ mod tests {
                 .rows
                 .insert("key", "new")
                 .unwrap();
-            publish();
+            end_flush(fjall);
             for snapshot in [&snapshot, &database.snapshot()] {
                 assert_eq!(snapshot.sequence(), before);
                 assert_eq!(snapshot.get(&table, "key")?, Some("old".into()));
@@ -702,6 +737,71 @@ mod tests {
         let after = database.snapshot();
         assert_eq!(after.get(&table, "key").unwrap(), Some("new".into()));
         assert!(after.sequence() > before);
+    }
+
+    /// Stands for a flush that ends now, which takes a number and publishes it.
+    fn end_flush(fjall: &Fjall) {
+        let supervisor = &fjall.inner().supervisor;
+        (supervisor.snapshot_tracker).set(supervisor.seqno.next() + 1);
+    }
+
+    /// Upkeep takes a number just before a commit does, and a transaction that picks its state
+    /// meanwhile is held up until the commit is done. It has missed the commit and conflicts.
+    #[test]
+    fn paused_start_conflicts() {
+        let folder = tempfile::tempdir().unwrap();
+        let (database, table) = open(folder.path());
+        table.insert("key", "old").unwrap();
+        let fjall = adapter(&database, &table).database.clone();
+        let (runs_tx, runs) = mpsc::channel();
+        let (go_tx, go) = mpsc::channel();
+        let written = table.clone();
+        let commit = std::thread::spawn(move || {
+            let hook = move || {
+                end_flush(&fjall);
+                runs_tx.send(()).unwrap();
+                go.recv().unwrap();
+            };
+            PAUSE.set(Some(("least", Box::new(hook))));
+            written.insert("key", "new").unwrap();
+        });
+        runs.recv().unwrap();
+        let hook = move || {
+            go_tx.send(()).unwrap();
+            // Long enough for the commit, if it does not have to wait for this thread.
+            std::thread::sleep(Duration::from_millis(200));
+        };
+        PAUSE.set(Some(("visible", Box::new(hook))));
+        let mut transaction = database.transaction().unwrap();
+        let stored = transaction.get(&table, "key").unwrap();
+        assert_eq!(stored, Some("old".into()));
+        transaction.insert(&table, "key", "stale");
+        commit.join().unwrap();
+        assert!(transaction.commit().unwrap_err().is_conflict());
+        assert_eq!(table.get("key").unwrap(), Some("new".into()));
+    }
+
+    /// Nobody reads the number of a flush that ends while a commit begins and then a lower one.
+    #[test]
+    fn sequence_stays_up() {
+        let folder = tempfile::tempdir().unwrap();
+        let (database, table) = open(folder.path());
+        let fjall = &adapter(&database, &table).database;
+        let (seen_tx, seen) = mpsc::channel();
+        let reader = fjall.clone();
+        let hook = move || {
+            end_flush(&reader);
+            std::thread::spawn(move || seen_tx.send(reader.sequence().unwrap()));
+            std::thread::sleep(Duration::from_millis(200));
+        };
+        PAUSE.set(Some(("before", Box::new(hook))));
+        let _lead = fjall.0.log.lead();
+        let checked = fjall.change(|_| {
+            let seen = seen.recv().unwrap();
+            assert!(seen <= fjall.sequence()?);
+            Ok(())
+        });
+        checked.unwrap();
     }
 
     /// Everything that changes the database or syncs its log waits for a commit that runs.
@@ -798,9 +898,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn failed_flush_frees() {
-        use std::sync::mpsc;
-        use std::time::Duration;
-
         use crate::ErrorKind;
         use fjall::AbstractTree;
 
