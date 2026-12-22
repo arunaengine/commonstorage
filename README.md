@@ -54,7 +54,8 @@ The words below bind every adapter. A caller may rely on them and on nothing els
 - A range keeps its state alive by itself. The snapshot and the transaction it came from may be dropped.
 - A read or range on a `Keyspace` sees at least every commit that was visible when it began. It may also see rows of
   commits that become visible later, one by one. Rows that must fit together are read from one snapshot. In a database
-  opened with `transactions(false)` the rows of one commit appear in the order they were written.
+  opened with `transactions(false)` the rows of one commit appear in the order they were written, and a key that one
+  commit writes twice can be missing to such a read for a moment.
 - Values are not copied on the way to the caller when the database can lend them.
 
 ## Commits
@@ -103,7 +104,7 @@ The words below bind every adapter. A caller may rely on them and on nothing els
   nobody waits for more to come. Each keeps its own outcome: the conflict of one leaves the others alone, and a sync that
   fails is reported to all that shared it. Commits with `Buffer` do not join them.
 - `Database::sync` brings every commit that was visible when it was called to the given durability. Callers that wait
-  at the same time share one sync, and a sync that has nothing to do is skipped. A sync to `Buffer` always asks the
+  at the same time for the same durability share one sync, and a sync that has nothing to do is skipped. A sync to `Buffer` always asks the
   database, so it tells whether writes are possible. It may wait for a sync that is running.
 - A `Buffer` commit may already be on disk when it returns, or at any time later. Files that its rows refer to must be
   synced before it.
@@ -185,7 +186,8 @@ they work with every adapter and from each to each.
   source, or it fails with `Damaged`.
 - Version 1 of the backup format does not change, so old backups stay readable.
 - `BackupReader::tree` puts files only below the folder it is given, which must be new or empty. It refuses absolute paths, `..`, on Windows also
-  names of drives and streams, and a file that exists. `BackupWriter::tree` refuses links.
+  names of drives and streams, and a file that exists. `BackupWriter::tree` refuses links below the folder it reads. A
+  link that is given as this folder is followed.
 
 ## What an export holds
 
@@ -207,9 +209,9 @@ they work with every adapter and from each to each.
 
 - Restores, moves and exports to a path need a target that does not exist in a folder that does. They build it in a folder
   `.unfinished-*` beside the target and sync it. Only then it gets the name of the target, and it replaces nothing. An
-  error removes the unfinished folder.
+  error removes the unfinished folder. If that fails too, it stays.
 - On Unix only its owner may enter the unfinished folder. On Windows it has the rights of the folder around it.
-- After a crash the unfinished folder may stay. Delete it. A target that exists is complete; without one start again.
+- After a crash the unfinished folder may stay as well. Delete it. A target that exists is complete; without one start again.
 - If only the sync after the renaming fails, the call reports it although the target is there and complete. Windows has no
   such sync, so a power loss right after success may still take the name of the target.
 - A file system that cannot refuse to replace a name, such as NFS, may replace an empty folder that appears under the name
