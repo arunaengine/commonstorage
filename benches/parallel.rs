@@ -346,7 +346,7 @@ impl PlainSqlite {
     fn open(folder: &Path) -> Self {
         std::fs::create_dir(folder).unwrap();
         let file = folder.join("database.sqlite");
-        let writer = Self::connect(&file);
+        let writer = Self::connect(&file, -16_384);
         let table = "(key BLOB PRIMARY KEY NOT NULL, value BLOB NOT NULL) WITHOUT ROWID;";
         let set_up = format!(
             "PRAGMA journal_mode=WAL; CREATE TABLE rows{table} CREATE TABLE written{table} BEGIN"
@@ -368,7 +368,8 @@ impl PlainSqlite {
         }
     }
 
-    fn connect(file: &Path) -> Connection {
+    /// Readers have a small cache, as in the adapter.
+    fn connect(file: &Path, cache_size: i64) -> Connection {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -377,7 +378,7 @@ impl PlainSqlite {
             false => Connection::open_with_flags(file, flags).unwrap(),
         };
         connection.busy_timeout(Duration::from_secs(5)).unwrap();
-        for (name, value) in [("cache_size", -16_384), ("synchronous", 1)] {
+        for (name, value) in [("cache_size", cache_size), ("synchronous", 1)] {
             connection.pragma_update(None, name, value).unwrap();
         }
         connection
@@ -435,12 +436,12 @@ impl Side for PlainSqlite {
     }
 
     fn latest_reads(&self) -> Work<'_> {
-        let connection = Self::connect(&self.file);
+        let connection = Self::connect(&self.file, -2_048);
         Box::new(move |step| assert!(plain_get(&connection, GET, picked(step)).is_some()))
     }
 
     fn snapshots(&self) -> Work<'_> {
-        let connection = Self::connect(&self.file);
+        let connection = Self::connect(&self.file, -2_048);
         Box::new(move |step| {
             let run = |sql: &str| {
                 let mut statement = connection.prepare_cached(sql).unwrap();
@@ -453,7 +454,7 @@ impl Side for PlainSqlite {
     }
 
     fn short_scans(&self) -> Work<'_> {
-        let connection = Self::connect(&self.file);
+        let connection = Self::connect(&self.file, -2_048);
         Box::new(move |step| {
             let start = &picked(step)[..8];
             let end = commonstorage::prefix_end(start).unwrap();
