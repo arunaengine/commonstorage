@@ -29,10 +29,13 @@ const FLUSH_POLL: Duration = Duration::from_millis(10);
 
 /// An open Fjall database. Every commit names its durability, so Fjall flushes none by itself.
 #[derive(Clone)]
-pub(crate) struct Fjall {
+pub(crate) struct Fjall(Arc<Open>);
+
+/// Behind one pointer, since every batch and transaction holds it.
+struct Open {
     database: OptimisticTxDatabase,
     transactions: bool,
-    writing: Arc<Writing>,
+    writing: Writing,
 }
 
 /// The state from before the commit that is being written. A flush can publish a number above
@@ -69,23 +72,23 @@ impl Fjall {
             Compression::Never => builder = builder.journal_compression(CompressionType::None),
             Compression::Always => builder = builder.journal_compression(CompressionType::Lz4),
         }
-        Ok(Self {
+        Ok(Self(Arc::new(Open {
             database: builder.open().map_err(named_error)?,
             transactions: options.transactions,
-            writing: Arc::default(),
-        })
+            writing: Writing::default(),
+        })))
     }
 
     fn inner(&self) -> &Database {
-        self.database.inner()
+        self.0.database.inner()
     }
 
     /// Runs one commit at a time, as Fjall does, and keeps the state from before it at hand.
     fn commit_alone(&self, commit: impl FnOnce() -> Result<()>) -> Result<()> {
-        let _order = (self.writing.order.lock()).unwrap_or_else(PoisonError::into_inner);
+        let _order = (self.0.writing.order.lock()).unwrap_or_else(PoisonError::into_inner);
         let before = Some(self.inner().snapshot());
-        *(self.writing.before.write()).unwrap_or_else(PoisonError::into_inner) = before;
-        let _written = Written(&self.writing);
+        *(self.0.writing.before.write()).unwrap_or_else(PoisonError::into_inner) = before;
+        let _written = Written(&self.0.writing);
         commit()
     }
 
@@ -95,7 +98,7 @@ impl Fjall {
         before: impl FnOnce(&fjall::Snapshot) -> T,
         current: impl FnOnce(&Database) -> T,
     ) -> T {
-        let writing = (self.writing.before.read()).unwrap_or_else(PoisonError::into_inner);
+        let writing = (self.0.writing.before.read()).unwrap_or_else(PoisonError::into_inner);
         match &*writing {
             Some(snapshot) => before(snapshot),
             None => current(self.inner()),
@@ -145,7 +148,7 @@ impl Engine for Fjall {
 
     fn batch(&self) -> Result<FjallBatch> {
         // Fjall checks transactions only against other transactions, so a batch must be one.
-        Ok(match self.transactions {
+        Ok(match self.0.transactions {
             true => FjallBatch::Tracked(self.transaction()?),
             false => FjallBatch::Direct(self.inner().batch(), self.clone()),
         })
@@ -153,7 +156,7 @@ impl Engine for Fjall {
 
     fn transaction(&self) -> Result<FjallTransaction> {
         Ok(FjallTransaction {
-            inner: self.database.write_tx().map_err(named_error)?,
+            inner: self.0.database.write_tx().map_err(named_error)?,
             database: self.clone(),
         })
     }
@@ -268,11 +271,11 @@ impl Table for FjallTable {
     /// Flushes a write newer than every journal that holds the keyspace. A compaction can drop
     /// its newest rows, and Fjall keeps those journals until a table is that new again.
     fn release_journal(&self) -> Result<()> {
-        let mut transaction = (self.database.database).write_tx().map_err(named_error)?;
+        let mut transaction = (self.database.0.database).write_tx().map_err(named_error)?;
         // The read turns a concurrent write of the key into a conflict, so no row changes.
         let stored = fjall::Readable::get(&transaction, &self.rows, CHECKPOINT);
         match stored.map_err(named_error)? {
-            Some(value) if self.database.transactions => {
+            Some(value) if self.database.0.transactions => {
                 transaction.insert(&self.rows, CHECKPOINT, value);
             }
             Some(_) => {}
@@ -459,8 +462,15 @@ fn create_options(options: &KeyspaceOptions) -> KeyspaceCreateOptions {
     created
 }
 
+/// The parts of a row, which Fjall has decoded already.
+#[inline]
+pub(crate) fn read_row(row: fjall::Guard) -> Result<(ByteView, ByteView)> {
+    let (key, value) = row.into_inner().map_err(named_error)?;
+    Ok((key.into(), value.into()))
+}
+
 /// Names a Fjall error by what a caller can do about it.
-pub(crate) fn named_error(error: fjall::Error) -> Error {
+fn named_error(error: fjall::Error) -> Error {
     let kind = match &error {
         fjall::Error::Io(cause) => return io_error(cause.kind(), error),
         fjall::Error::Storage(LsmError::Io(cause)) => return io_error(cause.kind(), error),

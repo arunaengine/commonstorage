@@ -7,6 +7,8 @@ use byteview::ByteView;
 
 use crate::engine::{AnyKeyspace, AnySnapshot, KeyBounds, Reader, each_engine, with_keyspace};
 use crate::error::{Error, Result};
+#[cfg(feature = "fjall")]
+use crate::fjall::read_row;
 use crate::keyspace::Keyspace;
 use crate::paged::PagedRows;
 
@@ -220,7 +222,7 @@ impl Iterator for Rows {
     fn next(&mut self) -> Option<Row> {
         match &mut self.0 {
             #[cfg(feature = "fjall")]
-            RowSource::Fjall(rows) => rows.next().map(|row| Row(RowData::Fjall(row))),
+            RowSource::Fjall(rows) => rows.next().map(|row| Row::from_read(read_row(row))),
             RowSource::Paged(rows) => rows.next().map(Row::from_read),
             RowSource::Failed(error) => error.take().map(|error| Row(RowData::Failed(error))),
         }
@@ -232,7 +234,7 @@ impl DoubleEndedIterator for Rows {
     fn next_back(&mut self) -> Option<Row> {
         match &mut self.0 {
             #[cfg(feature = "fjall")]
-            RowSource::Fjall(rows) => rows.next_back().map(|row| Row(RowData::Fjall(row))),
+            RowSource::Fjall(rows) => rows.next_back().map(|row| Row::from_read(read_row(row))),
             RowSource::Paged(rows) => rows.next_back().map(Row::from_read),
             RowSource::Failed(error) => error.take().map(|error| Row(RowData::Failed(error))),
         }
@@ -246,11 +248,10 @@ pub struct Row(RowData);
 enum RowData {
     Pair(ByteView, ByteView),
     Failed(Error),
-    #[cfg(feature = "fjall")]
-    Fjall(::fjall::Guard),
 }
 
 impl Row {
+    #[inline]
     fn from_read(row: Result<(ByteView, ByteView)>) -> Self {
         Self(match row {
             Ok((key, value)) => RowData::Pair(key, value),
@@ -261,8 +262,6 @@ impl Row {
     #[inline]
     pub fn key(self) -> Result<ByteView> {
         match self.0 {
-            #[cfg(feature = "fjall")]
-            RowData::Fjall(row) => row.key().map(Into::into).map_err(crate::fjall::named_error),
             RowData::Pair(key, _) => Ok(key),
             RowData::Failed(error) => Err(error),
         }
@@ -271,11 +270,6 @@ impl Row {
     #[inline]
     pub fn value(self) -> Result<ByteView> {
         match self.0 {
-            #[cfg(feature = "fjall")]
-            RowData::Fjall(row) => row
-                .value()
-                .map(Into::into)
-                .map_err(crate::fjall::named_error),
             RowData::Pair(_, value) => Ok(value),
             RowData::Failed(error) => Err(error),
         }
@@ -285,11 +279,6 @@ impl Row {
     #[inline]
     pub fn into_inner(self) -> Result<(ByteView, ByteView)> {
         match self.0 {
-            #[cfg(feature = "fjall")]
-            RowData::Fjall(row) => match row.into_inner() {
-                Ok((key, value)) => Ok((key.into(), value.into())),
-                Err(error) => Err(crate::fjall::named_error(error)),
-            },
             RowData::Pair(key, value) => Ok((key, value)),
             RowData::Failed(error) => Err(error),
         }
@@ -298,8 +287,6 @@ impl Row {
     /// The length of the value in bytes.
     pub fn size(self) -> Result<u32> {
         match self.0 {
-            #[cfg(feature = "fjall")]
-            RowData::Fjall(row) => row.size().map_err(crate::fjall::named_error),
             RowData::Pair(_, value) => Ok(value_size(&value)),
             RowData::Failed(error) => Err(error),
         }
