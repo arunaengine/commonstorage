@@ -5,6 +5,9 @@ use std::path::Path;
 
 use crate::error::{Error, ErrorKind, Result};
 
+/// The one file that holds all rows of an SQLite database.
+pub(crate) const SQLITE_FILE: &str = "database.sqlite";
+
 /// The databases this crate has adapters for.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 #[non_exhaustive]
@@ -13,15 +16,17 @@ pub enum DatabaseKind {
     Memory,
     #[default]
     Fjall,
+    Sqlite,
 }
 
 impl DatabaseKind {
-    pub const DURABLE: &'static [Self] = &[Self::Fjall];
+    pub const DURABLE: &'static [Self] = &[Self::Fjall, Self::Sqlite];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Memory => "memory",
             Self::Fjall => "fjall",
+            Self::Sqlite => "sqlite",
         }
     }
 
@@ -30,6 +35,7 @@ impl DatabaseKind {
         match self {
             Self::Memory => None,
             Self::Fjall => Some("version"),
+            Self::Sqlite => Some(SQLITE_FILE),
         }
     }
 
@@ -246,6 +252,7 @@ pub struct Strengths {
 #[cfg(test)]
 mod tests {
     use super::DatabaseKind;
+    use crate::error::ErrorKind;
 
     #[test]
     fn setting_names_durable() {
@@ -253,9 +260,25 @@ mod tests {
             " Fjall ".parse::<DatabaseKind>().unwrap(),
             DatabaseKind::Fjall
         );
+        assert_eq!(
+            "sqlite".parse::<DatabaseKind>().unwrap(),
+            DatabaseKind::Sqlite
+        );
         for name in ["memory", "", "postgres"] {
             let refused = name.parse::<DatabaseKind>().unwrap_err().to_string();
-            assert!(refused.contains("fjall"), "{refused}");
+            assert!(refused.contains("fjall or sqlite"), "{refused}");
         }
+    }
+
+    #[test]
+    fn mixed_folder_refused() {
+        let folder = tempfile::tempdir().unwrap();
+        assert_eq!(DatabaseKind::detect(folder.path()).unwrap(), None);
+        std::fs::write(folder.path().join("database.sqlite"), "").unwrap();
+        let found = DatabaseKind::detect(folder.path()).unwrap();
+        assert_eq!(found, Some(DatabaseKind::Sqlite));
+        std::fs::write(folder.path().join("version"), "").unwrap();
+        let mixed = DatabaseKind::detect(folder.path()).unwrap_err();
+        assert_eq!(mixed.kind(), ErrorKind::Mismatch);
     }
 }
