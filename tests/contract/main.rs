@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Runs the contract of the README against every adapter this build has.
 
-#![cfg_attr(not(feature = "fjall"), allow(dead_code))]
+#![cfg_attr(not(any(feature = "fjall", feature = "sqlite")), allow(dead_code))]
 
 mod conflicts;
 mod durability;
@@ -29,6 +29,17 @@ macro_rules! contract {
             $(#[test]
             fn $durable() {
                 crate::$part::$durable(&crate::support::Place::new(commonstorage::DatabaseKind::Fjall));
+            })*
+        }
+        #[cfg(feature = "sqlite")]
+        mod sqlite {
+            $(#[test]
+            fn $all() {
+                crate::$module::$all(&crate::support::Place::new(commonstorage::DatabaseKind::Sqlite));
+            })*
+            $(#[test]
+            fn $durable() {
+                crate::$part::$durable(&crate::support::Place::new(commonstorage::DatabaseKind::Sqlite));
             })*
         }
     };

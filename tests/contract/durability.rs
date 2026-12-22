@@ -123,7 +123,9 @@ pub fn torn_log_prefix(place: &Place) {
         batch.commit().unwrap();
     }
     let mut shortest = COMMITS;
-    for cut in [1_usize, 50, 700, 5_000, 20_000] {
+    // A database that logs whole pages loses only a few commits with 20,000 bytes.
+    let log = std::fs::read(newest_log(&place.folder())).expect("readable log");
+    for cut in [1, 50, 700, 5_000, 20_000, written_bytes(&log) / 2] {
         let copy = place.crashed_copy(&format!("cut {cut}"));
         tear_log(&newest_log(&copy), cut);
         let survivor = place.open_at(&copy, OpenOptions::new()).unwrap();
@@ -150,13 +152,16 @@ fn newest_log(folder: &Path) -> PathBuf {
     (files(folder).into_iter().rfind(is_log)).expect("the database has a log")
 }
 
-/// Cuts the last `bytes` written bytes off a log, which may end in unused zeros.
+/// Cuts the last `bytes` written bytes off a log.
 fn tear_log(path: &Path, bytes: usize) {
     let mut log = std::fs::read(path).expect("readable log");
-    let used = log
-        .iter()
-        .rposition(|byte| *byte != 0)
-        .map_or(0, |last| last + 1);
-    log.truncate(used.saturating_sub(bytes));
+    log.truncate(written_bytes(&log).saturating_sub(bytes));
     std::fs::write(path, log).expect("writable log");
+}
+
+/// The length of a log without the unused zeros at its end.
+fn written_bytes(log: &[u8]) -> usize {
+    log.iter()
+        .rposition(|byte| *byte != 0)
+        .map_or(0, |last| last + 1)
 }

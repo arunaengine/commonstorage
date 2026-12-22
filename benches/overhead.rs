@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Compares plain Fjall with the same work through this crate, in turns on equal databases.
+//! Compares plain Fjall with the same work through this crate on Fjall and on SQLite, in turns on
+//! equal databases.
 
 use std::hint::black_box;
 use std::path::Path;
@@ -22,40 +23,46 @@ const BATCH_ROWS: u64 = 500;
 fn main() {
     let root = tempfile::tempdir().expect("a temporary folder");
     let plain = Plain::open(&root.path().join("plain"));
-    let through = Through::open(&root.path().join("through"));
+    let through = Through::open(DatabaseKind::Fjall, &root.path().join("through"));
+    let sqlite = Through::open(DatabaseKind::Sqlite, &root.path().join("sqlite"));
     println!(
-        "{:<22} {:>12} {:>12} {:>8}",
-        "work", "fjall ns", "crate ns", "ratio"
+        "{:<22} {:>12} {:>12} {:>8} {:>12} {:>8}",
+        "work", "fjall ns", "crate ns", "ratio", "sqlite ns", "ratio"
     );
     compare(
         "full scan, keys",
         ROWS,
         || plain.scan_keys(),
         || through.scan_keys(),
+        || sqlite.scan_keys(),
     );
     compare(
         "full scan, rows",
         ROWS,
         || plain.scan_rows(),
         || through.scan_rows(),
+        || sqlite.scan_rows(),
     );
     compare(
         "short scan",
         SCANS,
         || plain.short_scans(),
         || through.short_scans(),
+        || sqlite.short_scans(),
     );
     compare(
         "point read",
         READS,
         || plain.point_reads(),
         || through.point_reads(),
+        || sqlite.point_reads(),
     );
     compare(
         "latest read",
         READS,
         || plain.latest_reads(),
         || through.latest_reads(),
+        || sqlite.latest_reads(),
     );
     let rows = BATCHES * BATCH_ROWS;
     compare(
@@ -63,30 +70,38 @@ fn main() {
         rows,
         || plain.write_batches(),
         || through.write_batches(),
+        || sqlite.write_batches(),
     );
     compare(
         "one-row commit",
         COMMITS,
         || plain.single_commits(),
         || through.single_commits(),
+        || sqlite.single_commits(),
     );
     compare(
         "open a snapshot",
         READS,
         || plain.open_snapshots(),
         || through.open_snapshots(),
+        || sqlite.open_snapshots(),
     );
 }
 
-/// Runs both in turns, so that both see the same machine, and prints the median per operation.
-fn compare(name: &str, operations: u64, plain: impl Fn() -> u64, through: impl Fn() -> u64) {
-    let mut times: [Vec<Duration>; 2] = [Vec::new(), Vec::new()];
+/// Runs all in turns, so that all see the same machine, and prints the median per operation.
+fn compare(
+    name: &str,
+    operations: u64,
+    plain: impl Fn() -> u64,
+    through: impl Fn() -> u64,
+    sqlite: impl Fn() -> u64,
+) {
+    let sides: [&dyn Fn() -> u64; 3] = [&plain, &through, &sqlite];
+    let mut times = [const { Vec::<Duration>::new() }; 3];
     for round in 0..=ROUNDS {
-        let turns: [(usize, &dyn Fn() -> u64); 2] = match round % 2 {
-            0 => [(0, &plain), (1, &through)],
-            _ => [(1, &through), (0, &plain)],
-        };
-        for (side, work) in turns {
+        for turn in 0..sides.len() {
+            let side = (turn + round) % sides.len();
+            let work = sides[side];
             let started = Instant::now();
             black_box(work());
             // The first round only warms the caches.
@@ -95,13 +110,14 @@ fn compare(name: &str, operations: u64, plain: impl Fn() -> u64, through: impl F
             }
         }
     }
-    let [plain, through] = times.map(|mut times| {
+    let [plain, through, sqlite] = times.map(|mut times| {
         times.sort_unstable();
         times[times.len() / 2].as_nanos() as f64 / operations as f64
     });
     println!(
-        "{name:<22} {plain:>12.1} {through:>12.1} {:>8.3}",
-        through / plain
+        "{name:<22} {plain:>12.1} {through:>12.1} {:>8.3} {sqlite:>12.1} {:>8.3}",
+        through / plain,
+        sqlite / plain
     );
 }
 
@@ -237,10 +253,11 @@ struct Through {
 }
 
 impl Through {
-    fn open(folder: &Path) -> Self {
+    fn open(kind: DatabaseKind, folder: &Path) -> Self {
         let options = OpenOptions::new().transactions(false);
-        let database = Database::open(DatabaseKind::Fjall, folder, options).unwrap();
-        let open = |name| database.keyspace(name, KeyspaceOptions::default()).unwrap();
+        let database = Database::open(kind, folder, options).unwrap();
+        let rows = KeyspaceOptions::default().small_rows(true);
+        let open = |name| database.keyspace(name, rows).unwrap();
         let (rows, written) = (open("rows"), open("written"));
         for start in (0..ROWS).step_by(10_000) {
             let mut batch = database.batch();
