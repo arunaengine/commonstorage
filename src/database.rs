@@ -75,7 +75,8 @@ impl Database {
         if kind == DatabaseKind::Memory {
             return Ok(Self::with_engine(memory_engine(), kind, None, &options));
         }
-        match DatabaseKind::detect(folder)? {
+        let found = DatabaseKind::detect(folder)?;
+        match found {
             Some(found) if found != kind => {
                 let message = format!("{} holds a {found} database", folder.display());
                 return Err(Error::new(ErrorKind::Mismatch, message));
@@ -86,7 +87,9 @@ impl Database {
             }
             _ => {}
         }
-        create_folder(folder)?;
+        if found.is_none() {
+            create_folder(folder)?;
+        }
         let engine = durable_engine(kind, folder, &options)?;
         Ok(Self::with_engine(
             engine,
@@ -433,20 +436,25 @@ impl Shared {
 }
 
 /// Creates `folder` with its parents and makes their names durable. Without that a power loss
-/// could take a database whose commits were synced.
+/// could take a database whose commits were synced. A folder that is there already may be left
+/// from an attempt whose sync failed.
 fn create_folder(folder: &Path) -> Result<()> {
-    let missing = |part: &&Path| !part.as_os_str().is_empty() && !part.exists();
-    let created: Vec<_> = folder.ancestors().take_while(missing).collect();
+    let found = folder.exists();
+    let parent = (folder.parent()).filter(|parent| !parent.as_os_str().is_empty());
+    if !found && let Some(parent) = parent {
+        create_folder(parent)?;
+    }
+    #[cfg(unix)]
+    let above = match std::fs::File::open(parent.unwrap_or(Path::new("."))) {
+        // Another program made the folder, since this one creates none that it cannot sync.
+        Err(error) if found && error.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Ok(());
+        }
+        above => above?,
+    };
     std::fs::create_dir_all(folder)?;
     #[cfg(unix)]
-    for part in created {
-        let parent = part
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty());
-        std::fs::File::open(parent.unwrap_or(Path::new(".")))?.sync_all()?;
-    }
-    #[cfg(not(unix))]
-    drop(created);
+    above.sync_all()?;
     Ok(())
 }
 
@@ -466,5 +474,30 @@ fn durable_engine(kind: DatabaseKind, folder: &Path, options: &OpenOptions) -> R
             ErrorKind::Unsupported,
             format!("this build has no {other} adapter"),
         )),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::create_folder;
+
+    /// A folder whose name could not be made durable is no more so at the next attempt.
+    #[test]
+    fn folder_retry_syncs() {
+        let place = tempfile::tempdir().unwrap();
+        let allow = |mode| {
+            std::fs::set_permissions(place.path(), PermissionsExt::from_mode(mode)).unwrap();
+        };
+        // New names are allowed, but not to open the folder for a sync.
+        allow(0o300);
+        let as_root = std::fs::read_dir(place.path()).is_ok();
+        let folder = place.path().join("above/database");
+        let tries = [create_folder(&folder), create_folder(&folder)];
+        allow(0o700);
+        assert!(as_root || tries.iter().all(Result::is_err), "{tries:?}");
+        create_folder(&folder).unwrap();
+        assert!(folder.is_dir());
     }
 }
