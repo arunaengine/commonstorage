@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Opens a database and hands out its keyspaces, snapshots, batches and transactions.
 
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -450,12 +452,19 @@ fn create_folder(folder: &Path) -> Result<()> {
         create_folder(parent)?;
     }
     #[cfg(unix)]
-    let above = match std::fs::File::open(parent.unwrap_or(Path::new("."))) {
-        // Another program made the folder, since this one creates none that it cannot sync.
-        Err(error) if found && error.kind() == std::io::ErrorKind::PermissionDenied => {
+    let above = {
+        let parent = parent.unwrap_or(Path::new("."));
+        // Another file system is mounted here, and its folder needs no name in the one above.
+        if found && folder.metadata()?.dev() != parent.metadata()?.dev() {
             return Ok(());
         }
-        above => above?,
+        match std::fs::File::open(parent) {
+            // Another program made the folder, since this one creates none that it cannot sync.
+            Err(error) if found && error.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Ok(());
+            }
+            above => above?,
+        }
     };
     std::fs::create_dir_all(folder)?;
     #[cfg(unix)]
@@ -486,7 +495,18 @@ fn durable_engine(kind: DatabaseKind, folder: &Path, options: &OpenOptions) -> R
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 
-    use super::create_folder;
+    use super::*;
+
+    /// No name in the file system of the kernel can be synced, and what is mounted there needs none.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mounted_folder_taken() {
+        let folder = Path::new("/sys/fs/cgroup");
+        let device = |folder: &Path| folder.metadata().map(|data| data.dev()).ok();
+        if device(folder) != device("/sys/fs".as_ref()) {
+            create_folder(folder).unwrap();
+        }
+    }
 
     /// A folder whose name could not be made durable is no more so at the next attempt.
     #[test]
