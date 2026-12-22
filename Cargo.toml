@@ -53,6 +53,10 @@ required-features = ["test-hooks"]
 name = "tools"
 required-features = ["tools"]
 
+[[test]]
+name = "workdir"
+required-features = ["tools"]
+
 [[bench]]
 name = "overhead"
 harness = false

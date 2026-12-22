@@ -65,6 +65,8 @@ pub(crate) fn copy_named(
     kind: DatabaseKind,
     prepare: impl FnOnce(&Database) -> Result<()>,
 ) -> Result<Vec<KeyspaceRows>> {
+    // The process may change its folder before the target is opened again and cleared.
+    let folder = &std::path::absolute(folder)?;
     if DatabaseKind::detect(folder)?.is_some() {
         let message = format!("{} holds a database already", folder.display());
         return Err(Error::new(ErrorKind::Invalid, message));
