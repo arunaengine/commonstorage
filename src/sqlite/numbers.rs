@@ -185,7 +185,10 @@ impl Number {
 
 #[cfg(test)]
 mod tests {
-    use super::{COVERED, NUMBERED, Number, Numbering, Numbers, next_number};
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use super::{COVERED, NUMBERED, Number, Numbering, Numbers, STATE_TRIES, next_number};
 
     #[test]
     fn bounds_stay_apart() {
@@ -218,7 +221,7 @@ mod tests {
     fn crossed_reader_repeats() {
         let (numbers, mut numbering) = (Numbers::new(1), Numbering::default());
         let mut commit = || {
-            let sequence = numbers.last.load(super::Ordering::Relaxed) + 1;
+            let sequence = numbers.last.load(Ordering::Relaxed) + 1;
             let stored = !numbering.takes_bound(&numbers);
             let number = Number { sequence, stored };
             numbers.show(number, || Ok(())).unwrap();
@@ -247,5 +250,35 @@ mod tests {
         assert_eq!(numbered(), NUMBERED as usize);
         let state = numbers.of_state(|| Ok(()), || panic!("nothing was committed meanwhile"));
         assert_eq!(state.unwrap(), numbers.last().unwrap());
+    }
+    /// A reader that quick commits cross again and again keeps them out at last.
+    #[test]
+    fn crossed_reader_waits() {
+        let numbers = Numbers::new(1);
+        let show = || {
+            let sequence = numbers.last.load(Ordering::Relaxed) + 1;
+            let stored = false;
+            numbers
+                .show(Number { sequence, stored }, || Ok(()))
+                .unwrap();
+        };
+        std::thread::scope(|scope| {
+            let (mut fixed, mut waiting) = (0, None);
+            let fix = || {
+                fixed += 1;
+                if fixed <= STATE_TRIES {
+                    show();
+                    return Ok(());
+                }
+                let commit = waiting.insert(scope.spawn(show));
+                std::thread::sleep(Duration::from_millis(100));
+                assert!(!commit.is_finished(), "a commit crossed the reader again");
+                Ok(())
+            };
+            let state = numbers.of_state(fix, || panic!("no commit has stored its number"));
+            assert_eq!(state.unwrap(), 1 + STATE_TRIES as u64);
+            waiting.unwrap().join().unwrap();
+        });
+        assert_eq!(numbers.last(), Some(2 + STATE_TRIES as u64));
     }
 }
