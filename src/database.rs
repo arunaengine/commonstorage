@@ -75,6 +75,7 @@ impl Database {
             }
             _ => {}
         }
+        create_folder(folder)?;
         let engine = durable_engine(kind, folder, &options)?;
         Ok(Self::with_engine(
             engine,
@@ -223,6 +224,7 @@ impl Database {
     /// Whether writes are refused until the database is reopened.
     pub fn is_refused(&self) -> bool {
         self.0.refused.load(Ordering::Acquire)
+            || each_engine!(AnyEngine, &self.0.engine, engine => engine.is_refused())
     }
 
     /// Bytes of the files with rows and of the write log, about what the database takes on disk.
@@ -397,6 +399,24 @@ impl Shared {
             }),
         }
     }
+}
+
+/// Creates `folder` with its parents and makes their names durable. Without that a power loss
+/// could take a database whose commits were synced.
+fn create_folder(folder: &Path) -> Result<()> {
+    let missing = |part: &&Path| !part.as_os_str().is_empty() && !part.exists();
+    let created: Vec<_> = folder.ancestors().take_while(missing).collect();
+    std::fs::create_dir_all(folder)?;
+    #[cfg(unix)]
+    for part in created {
+        let parent = part
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty());
+        std::fs::File::open(parent.unwrap_or(Path::new(".")))?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    drop(created);
+    Ok(())
 }
 
 fn memory_engine() -> AnyEngine {
