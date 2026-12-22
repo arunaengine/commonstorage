@@ -33,6 +33,10 @@ const BLOCK_BYTES: u32 = 4 << 20;
 /// Fjall slows writes down at 20 tables in the first level and stops them at 30, so merging has
 /// to begin well before.
 const FIRST_TABLES: u8 = 16;
+/// Sealed memtables and runs in the first level from which a commit waits. Fjall waits from 4 and
+/// 30, and while a commit is written two more memtables and four more runs can come.
+const SEALED_MEMTABLES: usize = 2;
+const FIRST_RUNS: usize = 26;
 /// Pause between two looks at a running flush.
 const FLUSH_POLL: Duration = Duration::from_millis(10);
 
@@ -118,6 +122,20 @@ impl Fjall {
     fn persist(&self, durability: Durability) -> Result<()> {
         let mode = persist_mode(durability);
         self.inner().persist(mode).map_err(named_error)
+    }
+
+    /// Waits until Fjall has flushed and merged enough of the tables to take more rows. Fjall
+    /// itself waits for that within a commit, and forever once the thread that flushes has failed.
+    fn make_room(&self, tables: &[FjallTable]) -> Result<()> {
+        for table in tables {
+            while table.rows.sealed_memtable_count() >= SEALED_MEMTABLES
+                || table.rows.tree.l0_run_count() >= FIRST_RUNS
+            {
+                self.persist(Durability::Buffer)?;
+                std::thread::sleep(FLUSH_POLL);
+            }
+        }
+        Ok(())
     }
 
     /// Runs a change while no commit runs.
@@ -260,6 +278,10 @@ impl Applier for Fjall {
         &self.0.log
     }
 
+    fn prepare(&self, writes: &Writes<FjallTable>) -> Result<()> {
+        self.make_room(&writes.tables)
+    }
+
     /// A row that is written twice in one commit is missing for a moment. Without transactions
     /// a reader of the latest rows may rely on their order, so there each key comes once.
     fn joint(&self, commits: &[Writes<FjallTable>]) -> usize {
@@ -279,6 +301,10 @@ impl Applier for Fjall {
     }
 
     fn apply(&self, commits: &mut [Writes<FjallTable>], durability: Durability) -> Result<u64> {
+        for writes in commits.iter() {
+            // Others may have filled the room since this commit began to wait for its turn.
+            self.make_room(&writes.tables)?;
+        }
         let rows = commits.iter().map(|writes| writes.rows.len()).sum();
         let count = commits.len() as u64;
         let mut batch = OwnedWriteBatch::with_capacity(self.inner().clone(), rows)
@@ -383,8 +409,11 @@ impl Table for FjallTable {
     /// Flushes a write newer than every journal that holds the keyspace. A compaction can drop
     /// its newest rows, and Fjall keeps those journals until a table is that new again.
     fn release_journal(&self) -> Result<()> {
+        let table = std::slice::from_ref(self);
+        self.database.make_room(table)?;
         // No commit runs meanwhile, so the row that is read is still the latest.
         let written = self.database.change_alone(|| {
+            self.database.make_room(table)?;
             match self.rows.get(CHECKPOINT).map_err(named_error)? {
                 Some(value) => self.rows.insert(CHECKPOINT, value),
                 None => self.rows.remove(CHECKPOINT),
@@ -511,4 +540,66 @@ fn io_error(kind: std::io::ErrorKind, error: fjall::Error) -> Error {
         _ => ErrorKind::Io,
     };
     Error::new(kind, error)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use fjall::AbstractTree;
+
+    use crate::engine::AnyKeyspace;
+    use crate::{Database, DatabaseKind, Durability, ErrorKind, KeyspaceOptions, OpenOptions};
+
+    /// Fjall's threads end once a flush has failed, and no writer may wait for them.
+    #[test]
+    fn failed_flush_frees() {
+        let folder = tempfile::tempdir().unwrap();
+        let options = OpenOptions::new();
+        let database = Database::open(DatabaseKind::Fjall, folder.path(), options).unwrap();
+        let open = |name| (database.keyspace(name, KeyspaceOptions::default())).unwrap();
+        let (table, other) = (open("rows"), open("other"));
+        let AnyKeyspace::Fjall(rows) = table.owned_by(database.id()).unwrap() else {
+            panic!("another database");
+        };
+        // As many memtables as Fjall allows, with no thread on its way to flush them.
+        for number in 0..4_u32 {
+            rows.rows.tree.insert(number.to_be_bytes(), "row", 1);
+            rows.rows.tree.rotate_memtable().unwrap();
+        }
+        std::fs::remove_dir_all(folder.path().join("keyspaces")).unwrap();
+        // Threads that hang must fail the test and not hold it, so they are not joined.
+        let (ended_tx, ended) = mpsc::channel();
+        let start = |work: Box<dyn FnOnce() -> crate::Result<()> + Send>| {
+            let ended_tx = ended_tx.clone();
+            std::thread::spawn(move || ended_tx.send(work().map_err(|error| error.kind())));
+        };
+        for durability in [Durability::Buffer, Durability::SyncData] {
+            for _ in 0..3 {
+                let mut batch = database.batch().durability(durability);
+                batch.insert(&table, "key", "row");
+                start(Box::new(|| batch.commit()));
+            }
+        }
+        let released = table.clone();
+        start(Box::new(move || released.release_journal()));
+        let next = |seconds| ended.recv_timeout(Duration::from_secs(seconds));
+        assert_eq!(next(1), Err(mpsc::RecvTimeoutError::Timeout));
+        // Those that wait hold back no other keyspace.
+        let free = other.clone();
+        start(Box::new(move || free.insert("key", "row")));
+        assert_eq!(next(30).expect("another keyspace hangs"), Ok(()));
+        rows.rows.tree.insert("last", "row", 1);
+        rows.rows.rotate_memtable().unwrap();
+        for _ in 0..7 {
+            let refused = next(30).expect("a writer hangs");
+            assert_eq!(refused, Err(ErrorKind::Refused));
+        }
+        assert!(database.is_refused());
+        assert_eq!(
+            other.insert("key", "row").unwrap_err().kind(),
+            ErrorKind::Refused
+        );
+    }
 }

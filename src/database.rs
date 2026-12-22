@@ -327,7 +327,7 @@ impl Shared {
     }
 
     /// Remembers that the database refuses writes, whichever call finds it out.
-    fn note_refusal<T>(&self, result: Result<T>) -> Result<T> {
+    pub(crate) fn note_refusal<T>(&self, result: Result<T>) -> Result<T> {
         if matches!(&result, Err(error) if error.kind() == ErrorKind::Refused) {
             self.refused.store(true, Ordering::Release);
         }

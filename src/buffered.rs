@@ -28,6 +28,11 @@ pub(crate) trait Applier: Engine {
     /// Brings writes into the order that suits the database, before their commit waits.
     fn arrange(_writes: &mut Writes<Self::Keyspace>) {}
 
+    /// Waits until the database can take the writes. Others can commit meanwhile.
+    fn prepare(&self, _writes: &Writes<Self::Keyspace>) -> Result<()> {
+        Ok(())
+    }
+
     /// How many commits from the front may be applied as one.
     fn joint(&self, commits: &[Writes<Self::Keyspace>]) -> usize {
         commits.len()
@@ -322,6 +327,7 @@ impl<T: Table> CommitLog<T> {
         mut commit: Commit<T>,
     ) -> Result<()> {
         E::arrange(&mut commit.writes);
+        owner.note_refusal(engine.prepare(&commit.writes))?;
         if let Some(_lead) = self.group.try_lead() {
             self.check(commit.reads)?;
             let writes = std::slice::from_mut(&mut commit.writes);
