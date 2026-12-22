@@ -99,9 +99,9 @@ The words below bind every adapter. A caller may rely on them and on nothing els
 
 - After a power loss the database holds all commits up to some point of their order and none after it, or opening it
   fails with `Damaged`. No commit is ever there in part. `clear` is the one exception.
-- Commits with `SyncData` or `SyncAll` that wait at the same time share one sync, and nobody waits for more to come.
-  Each keeps its own outcome: the conflict of one leaves the others alone, and a sync that fails is reported to all.
-  Commits with `Buffer` do not join them.
+- Commits with `SyncData` or `SyncAll` that wait at the same time share one sync as far as the database allows, and
+  nobody waits for more to come. Each keeps its own outcome: the conflict of one leaves the others alone, and a sync that
+  fails is reported to all that shared it. Commits with `Buffer` do not join them.
 - `Database::sync` brings every commit that was visible when it was called to the given durability. Callers that wait
   at the same time share one sync, and a sync that has nothing to do is skipped. A sync to `Buffer` always asks the
   database, so it tells whether writes are possible. It may wait for a sync that is running.
