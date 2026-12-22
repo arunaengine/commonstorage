@@ -9,7 +9,7 @@ use byteview::ByteView;
 use rusqlite::Connection;
 
 use crate::buffered::Applier;
-use crate::engine::{Engine, KeyBounds, Reader, Table, Writer};
+use crate::engine::{AnyKeyspace, Engine, KeyBounds, Reader, Table, Writer};
 use crate::sqlite::Sqlite;
 use crate::sqlite::pool::{SqliteSnapshot, read_sequence, run};
 use crate::sqlite::table::{SqliteTable, checksum};
@@ -565,6 +565,27 @@ fn ended_snapshot_fails() {
     put(&adapter, &table, 1, vec![2]).unwrap();
     let failed = Reader::get(&snapshot, &table, &1_u32.to_be_bytes()).unwrap_err();
     assert_eq!(failed.kind(), ErrorKind::Io);
+}
+
+/// What only the write log knows refuses everything, before a conflict is looked for.
+#[test]
+fn broken_log_refuses() {
+    let place = Place::new();
+    let database = place.open();
+    let table = rows(&database, "rows");
+    let mut lost = database.transaction().unwrap();
+    assert_eq!(lost.get(&table, "key").unwrap(), None);
+    lost.insert(&table, "mine", "row");
+    table.insert("key", "row").unwrap();
+    let AnyKeyspace::Sqlite(rows) = table.owned_by(database.id()).unwrap() else {
+        panic!("another database");
+    };
+    let broken = std::io::Error::other("injected by the test");
+    rows.state.journal.fail(broken.into());
+    assert_eq!(lost.commit().unwrap_err().kind(), ErrorKind::Refused);
+    let created = database.keyspace("new", KeyspaceOptions::default());
+    assert_eq!(created.unwrap_err().kind(), ErrorKind::Refused);
+    assert_eq!(database.keyspace_names().unwrap(), ["rows"]);
 }
 
 #[cfg(unix)]

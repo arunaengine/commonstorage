@@ -217,6 +217,10 @@ impl Engine for Fjall {
     type Batch = Batch<Self>;
 
     fn open_keyspace(&self, name: &str, options: &KeyspaceOptions) -> Result<FjallTable> {
+        if !self.inner().keyspace_exists(name) {
+            // Fjall would create it also after a flush failed in the background.
+            self.persist(Durability::Buffer)?;
+        }
         #[cfg(unix)]
         let mut unsynced = (self.0.unsynced.lock()).unwrap_or_else(PoisonError::into_inner);
         #[cfg(unix)]
@@ -979,6 +983,32 @@ mod tests {
         allow(0o700);
         assert!(as_root || tries.iter().all(Result::is_err), "{tries:?}");
         create().unwrap().insert("key", "row").unwrap();
+    }
+
+    /// A flush that failed in the background is known before a keyspace is created.
+    #[cfg(unix)]
+    #[test]
+    fn failed_flush_noticed() {
+        let folder = tempfile::tempdir().unwrap();
+        let (database, table) = open(folder.path());
+        let rows = adapter(&database, &table);
+        table.insert("key", "row").unwrap();
+        let files = folder.path().join("keyspaces");
+        std::fs::remove_dir_all(&files).unwrap();
+        rows.rows.rotate_memtable().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while rows.database.persist(Durability::Buffer).is_ok() {
+            assert!(std::time::Instant::now() < deadline, "no flush failed");
+            std::thread::sleep(FLUSH_POLL);
+        }
+        std::fs::create_dir(&files).unwrap();
+        let refused = database.keyspace("new", KeyspaceOptions::default());
+        assert_eq!(refused.unwrap_err().kind(), crate::ErrorKind::Refused);
+        assert!(!database.keyspace_exists("new").unwrap());
+        assert!(database.is_refused());
+        database
+            .keyspace("rows", KeyspaceOptions::default())
+            .unwrap();
     }
 
     /// Fjall's threads end once a flush has failed, and no writer may wait for them.

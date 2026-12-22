@@ -163,7 +163,8 @@ impl Database {
         }
         let inner = map_engine!(
             AnyEngine => AnyKeyspace, &self.0.engine, engine => engine.open_keyspace(name, &options)
-        )?;
+        );
+        let inner = self.0.note_refusal(inner)?;
         Ok(Keyspace::new(Arc::clone(&self.0), inner))
     }
 
@@ -237,8 +238,7 @@ impl Database {
 
     /// Whether writes are refused until the database is reopened.
     pub fn is_refused(&self) -> bool {
-        self.0.refused.load(Ordering::Acquire)
-            || each_engine!(AnyEngine, &self.0.engine, engine => engine.is_refused())
+        self.0.is_refused()
     }
 
     /// Bytes of the files with rows and of the write log, about what the database takes on disk.
@@ -368,10 +368,15 @@ impl Shared {
         if self.read_only {
             return Err(Error::read_only());
         }
-        match self.refused.load(Ordering::Acquire) {
+        match self.is_refused() {
             true => Err(Error::refused()),
             false => Ok(()),
         }
+    }
+
+    fn is_refused(&self) -> bool {
+        self.refused.load(Ordering::Acquire)
+            || each_engine!(AnyEngine, &self.engine, engine => engine.is_refused())
     }
 
     #[cfg(not(feature = "test-hooks"))]
