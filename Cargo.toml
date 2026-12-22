@@ -1,0 +1,25 @@
+[package]
+name = "commonstorage"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+description = "One interface for ordered key-value databases, with its contract and adapters"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/arunaengine/commonstorage"
+readme = "README.md"
+keywords = ["database", "key-value", "storage", "fjall", "embedded"]
+categories = ["database"]
+
+[features]
+default = []
+fjall = ["dep:fjall"]
+# Lets tests make the next commit or sync fail.
+test-hooks = []
+
+[dependencies]
+byteview = "0.10.2"
+fjall = { version = "3.1.13", optional = true }
+
+[dev-dependencies]
+fjall = "3.1.13"
+tempfile = "3.27.0"
