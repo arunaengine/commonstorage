@@ -48,7 +48,22 @@ pub fn buffer_survives_crash(place: &Place) {
     let survived = collect(rows(&survivor, "rows").iter());
     assert_eq!(survived, collect(table.iter()));
     assert_eq!(survived.len(), 2);
-    assert!(survivor.sequence().unwrap() >= database.sequence().unwrap());
+}
+
+/// The number of a commit is never given again, however the database ended.
+pub fn sequence_survives_crash(place: &Place) {
+    let database = place.open();
+    let table = rows(&database, "rows");
+    for number in 0..200_u32 {
+        table.insert(number.to_be_bytes(), "row").unwrap();
+    }
+    let last = database.sequence().unwrap();
+    let copy = place.crashed_copy("crashed");
+    let survivor = place.open_at(&copy, OpenOptions::new()).unwrap();
+    let sequence = survivor.sequence().unwrap();
+    assert!(sequence >= last, "{sequence} is below {last}");
+    rows(&survivor, "rows").insert("later", "row").unwrap();
+    assert!(survivor.sequence().unwrap() > sequence);
 }
 
 pub fn sequence_survives_reopen(place: &Place) {

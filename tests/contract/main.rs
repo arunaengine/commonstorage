@@ -125,6 +125,7 @@ contract! {
         durability::rows_survive_reopen,
         durability::buffer_survives_crash,
         durability::sequence_survives_reopen,
+        durability::sequence_survives_crash,
         durability::sequence_can_start,
         durability::idle_sync_skipped,
         durability::torn_log_prefix,
