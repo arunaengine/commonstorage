@@ -4,7 +4,7 @@
 
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use rusqlite::config::DbConfig;
 use rusqlite::wal::CheckpointMode;
@@ -14,6 +14,7 @@ use crate::config::Durability;
 use crate::error::{Error, ErrorKind, Result};
 use crate::sqlite::errors::{is_lost_sync, named_error};
 use crate::sqlite::numbers::Numbers;
+use crate::sqlite::pool::Pool;
 use crate::sqlite::writer::{WriteConnection, WriterTurn};
 
 /// Bytes of one page in the log with its header.
@@ -33,6 +34,8 @@ pub(crate) struct Journal {
     syncing: Mutex<()>,
     copier: Mutex<Connection>,
     writer: Mutex<WriteConnection>,
+    /// Idle readers, which may be in an old state that needs the log.
+    readers: Arc<Pool>,
     pub(crate) numbers: Numbers,
     /// Set by a write or sync with an unknown outcome. Nothing is written after it.
     broken: AtomicBool,
@@ -63,6 +66,7 @@ impl Journal {
         file: File,
         copier: Connection,
         writer: Connection,
+        readers: Arc<Pool>,
         bytes: Option<u64>,
     ) -> Result<Self> {
         let bytes = bytes.unwrap_or(LOG_BYTES).max(LEAST_BYTES);
@@ -81,6 +85,7 @@ impl Journal {
             syncing: Mutex::default(),
             copier: Mutex::new(copier),
             writer: Mutex::new(writer),
+            readers,
             broken: AtomicBool::new(false),
             limit,
             held: AtomicU64::new(0),
@@ -147,6 +152,7 @@ impl Journal {
     /// Copies rows from the log into the database file as far as no snapshot needs the old
     /// ones, and returns the frames of the log. Commits and reads go on meanwhile.
     pub(crate) fn copy(&self) -> Result<u32> {
+        self.readers.clear();
         let mut tries = 1;
         let (frames, copied) = loop {
             match self.checkpoint(CheckpointMode::PASSIVE) {
@@ -168,7 +174,11 @@ impl Journal {
     /// rest of the copy and a moment for snapshots that still read the log.
     fn restart(&self) -> Result<()> {
         let turn = self.writer()?;
-        match self.checkpoint(CheckpointMode::RESTART) {
+        self.readers.keep_clear(true);
+        self.readers.clear();
+        let restarted = self.checkpoint(CheckpointMode::RESTART);
+        self.readers.keep_clear(false);
+        match restarted {
             Err(error) if error.kind() == ErrorKind::Locked => {
                 self.held.store(turn.sequence(), Ordering::Release);
                 Ok(())
@@ -295,6 +305,7 @@ impl Journal {
 
 impl Drop for Journal {
     fn drop(&mut self) {
+        self.readers.close();
         let writer = self
             .writer
             .get_mut()

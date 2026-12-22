@@ -38,9 +38,9 @@ const WRITER_CACHE: u64 = 16 << 20;
 #[derive(Clone)]
 pub(crate) struct Sqlite(Arc<State>);
 
-/// The parts close in this order: readers, the log with its writer, and last the lock.
+/// The parts close in this order: readers and the log with its writer, and last the lock.
 pub(crate) struct State {
-    pool: Pool,
+    pool: Arc<Pool>,
     tables: RwLock<BTreeMap<String, Arc<TableInfo>>>,
     commits: Arc<CommitLog<SqliteTable>>,
     files: Arc<Files>,
@@ -67,14 +67,17 @@ impl Sqlite {
         // A connection that has read nothing yet does not know that there is a log to copy.
         read_sequence(&copier)?;
         let log = files.open_log()?;
-        let journal = Arc::new(Journal::new(log, copier, writer, options.journal_bytes)?);
+        let pool = Arc::new(Pool::new(Arc::clone(&files)));
+        let readers = Arc::clone(&pool);
+        let journal = Journal::new(log, copier, writer, readers, options.journal_bytes)?;
+        let journal = Arc::new(journal);
         let thread = {
             let journal = Arc::clone(&journal);
             let builder = std::thread::Builder::new().name("sqlite-journal".to_owned());
             builder.spawn(move || journal.run())?
         };
         Ok(Self(Arc::new(State {
-            pool: Pool::new(Arc::clone(&files)),
+            pool,
             tables: RwLock::new(tables),
             commits: Arc::default(),
             files,

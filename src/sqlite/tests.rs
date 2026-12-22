@@ -185,7 +185,8 @@ fn reads_use_keys() {
             }
             Ok(())
         };
-        adapter.0.pool.read(explain).unwrap();
+        let numbers = &adapter.0.journal.numbers;
+        adapter.0.pool.read(numbers, explain).unwrap();
     }
 }
 
@@ -286,6 +287,44 @@ fn log_shrinks_again() {
     put(&adapter, &table, 0, vec![2]).unwrap();
     assert!(adapter.journal_bytes().unwrap() <= LIMIT);
     assert_eq!(table.range(ALL).count(), 200);
+}
+
+/// A reader stays in its state for the next one, which gets it only while it is the present
+/// one, and it does not hold the log meanwhile.
+#[test]
+fn parked_state_serves() {
+    let place = Place::new();
+    let adapter = place.adapter();
+    let table = table(&adapter);
+    let numbers = &adapter.0.journal.numbers;
+    let parked = || {
+        let idle = adapter.0.pool.take().unwrap();
+        idle.parked
+            .is_some_and(|sequence| numbers.is_last(sequence))
+    };
+    for number in 0..3 {
+        put(&adapter, &table, 1, vec![number]).unwrap();
+        for _ in 0..2 {
+            let stored = table.get(&1_u32.to_be_bytes()).unwrap();
+            assert_eq!(stored, Some([number].into()));
+            let snapshot = adapter.snapshot().unwrap();
+            assert_eq!(snapshot.sequence(), adapter.sequence().unwrap());
+            let stored = Reader::get(&snapshot, &table, &1_u32.to_be_bytes());
+            assert_eq!(stored.unwrap(), Some([number].into()));
+        }
+    }
+    assert!(parked());
+    // The connection that was taken is closed, so this parks another one.
+    drop(adapter.snapshot().unwrap());
+    for number in 0..200 {
+        put(&adapter, &table, number, vec![1; 8_000]).unwrap();
+    }
+    assert!(!parked());
+    drop(adapter.snapshot().unwrap());
+    adapter.trim_journal().unwrap();
+    assert!(!parked());
+    put(&adapter, &table, 0, vec![2]).unwrap();
+    assert!(adapter.journal_bytes().unwrap() <= 1 << 20);
 }
 
 /// Nobody has to ask for the space of a cleared keyspace, and older snapshots keep its rows.

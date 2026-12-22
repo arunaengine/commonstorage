@@ -312,17 +312,17 @@ impl Table for SqliteTable {
 
     fn get(&self, key: &[u8]) -> Result<Option<ByteView>> {
         let read = |connection: &Connection| self.info.get(connection, key);
-        self.state.pool.read(read)
+        (self.state.pool).read(&self.state.journal.numbers, read)
     }
 
     fn contains_key(&self, key: &[u8]) -> Result<bool> {
         let read = |connection: &Connection| self.info.contains(connection, key);
-        self.state.pool.read(read)
+        (self.state.pool).read(&self.state.journal.numbers, read)
     }
 
     fn size_of(&self, key: &[u8]) -> Result<Option<u32>> {
         let read = |connection: &Connection| self.info.size(connection, key);
-        self.state.pool.read(read)
+        (self.state.pool).read(&self.state.journal.numbers, read)
     }
 
     fn range(&self, bounds: KeyBounds<'_>) -> Rows {

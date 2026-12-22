@@ -68,6 +68,13 @@ impl Numbers {
         Some(self.last.load(Ordering::Acquire))
     }
 
+    /// Whether a state with this number is certainly still the present one.
+    pub(crate) fn is_last(&self, sequence: u64) -> bool {
+        !self.numbered.load(Ordering::Acquire)
+            && self.quick.load(Ordering::Acquire).is_multiple_of(2)
+            && self.last.load(Ordering::Acquire) == sequence
+    }
+
     /// Runs `fix`, which fixes a state and may have to do so again, and returns the number of the
     /// state. `stored` reads what the file holds there.
     pub(crate) fn of_state(
