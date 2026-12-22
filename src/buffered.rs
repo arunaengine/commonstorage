@@ -53,7 +53,7 @@ pub(crate) trait Applier: Engine {
 pub(crate) struct Writes<T> {
     pub(crate) tables: Vec<T>,
     pub(crate) rows: Vec<Write>,
-    bytes: usize,
+    pub(crate) bytes: usize,
 }
 
 pub(crate) struct Write {

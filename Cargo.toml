@@ -15,7 +15,7 @@ all-features = true
 
 [features]
 default = []
-fjall = ["dep:fjall"]
+fjall = ["dep:fjall", "dep:lsm-tree"]
 sqlite = ["dep:rusqlite", "dep:xxhash-rust"]
 # Backups, copies between databases that are compared row by row, and exports.
 tools = ["dep:blake3", "dep:rustix", "dep:tempfile", "dep:thiserror"]
@@ -26,6 +26,8 @@ test-hooks = []
 blake3 = { version = "1.8.9", optional = true }
 byteview = "0.10.2"
 fjall = { version = "3.1.13", optional = true }
+# The tree within Fjall, which can read the state at a number of the adapter's own.
+lsm-tree = { version = "3.1.10", default-features = false, optional = true }
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "cache", "wal"], optional = true }
 tempfile = { version = "3.27.0", optional = true }
 thiserror = { version = "2.0.21", optional = true }

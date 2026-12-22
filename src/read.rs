@@ -8,7 +8,7 @@ use byteview::ByteView;
 use crate::engine::{AnyKeyspace, AnySnapshot, KeyBounds, Reader, each_engine, with_keyspace};
 use crate::error::{Error, Result};
 #[cfg(feature = "fjall")]
-use crate::fjall::{Fjall, read_row};
+use crate::fjall::FjallRows;
 use crate::keyspace::Keyspace;
 use crate::overlay::Overlay;
 use crate::paged::{LateRow, PagedRows, PagedValue, Pair};
@@ -191,13 +191,8 @@ enum RowSource {
     Paged(Box<PagedRows>),
     Overlaid(Box<Overlay>),
     Failed(Option<Error>),
-    /// Fjall removes a file once its last reader ends, also after the database was opened anew
-    /// and uses that name again. So a range keeps its database open.
     #[cfg(feature = "fjall")]
-    Fjall {
-        rows: ::fjall::Iter,
-        _database: Fjall,
-    },
+    Fjall(FjallRows),
 }
 
 impl Rows {
@@ -223,11 +218,8 @@ impl Rows {
     }
 
     #[cfg(feature = "fjall")]
-    pub(crate) fn fjall(rows: ::fjall::Iter, database: Fjall) -> Self {
-        Self(RowSource::Fjall {
-            rows,
-            _database: database,
-        })
+    pub(crate) fn fjall(rows: FjallRows) -> Self {
+        Self(RowSource::Fjall(rows))
     }
 }
 
@@ -238,7 +230,7 @@ impl Iterator for Rows {
     fn next(&mut self) -> Option<Row> {
         match &mut self.0 {
             #[cfg(feature = "fjall")]
-            RowSource::Fjall { rows, .. } => rows.next().map(|row| Row::from_read(read_row(row))),
+            RowSource::Fjall(rows) => rows.take(false).map(Row::from_read),
             RowSource::Paged(rows) => rows.next().map(|row| Row::from_page(row, rows)),
             RowSource::Overlaid(rows) => rows.take(false),
             RowSource::Failed(error) => error.take().map(|error| Row(RowData::Failed(error))),
@@ -251,9 +243,7 @@ impl DoubleEndedIterator for Rows {
     fn next_back(&mut self) -> Option<Row> {
         match &mut self.0 {
             #[cfg(feature = "fjall")]
-            RowSource::Fjall { rows, .. } => {
-                rows.next_back().map(|row| Row::from_read(read_row(row)))
-            }
+            RowSource::Fjall(rows) => rows.take(true).map(Row::from_read),
             RowSource::Paged(rows) => rows.next_back().map(|row| Row::from_page(row, rows)),
             RowSource::Overlaid(rows) => rows.take(true),
             RowSource::Failed(error) => error.take().map(|error| Row(RowData::Failed(error))),
