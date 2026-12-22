@@ -18,7 +18,11 @@ fn relative_targets_stay() {
     let source = Database::memory();
     let table = |database: &Database| database.keyspace("rows", KeyspaceOptions::default());
     table(&source).unwrap().insert("key", "copied").unwrap();
-    for kind in DatabaseKind::DURABLE {
+    let built = |kind: &&DatabaseKind| match kind {
+        DatabaseKind::Fjall => cfg!(feature = "fjall"),
+        _ => cfg!(feature = "sqlite"),
+    };
+    for kind in DatabaseKind::DURABLE.iter().filter(built) {
         let name = kind.to_string();
         let value = |folder: &std::path::Path| {
             let database = Database::open_existing(folder.join(&name), OpenOptions::new()).unwrap();
