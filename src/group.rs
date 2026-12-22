@@ -276,3 +276,89 @@ fn unfinished() -> Error {
     let message = "the commit this one had joined did not finish";
     Error::new(ErrorKind::Io, message)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use super::{CommitGroup, GROUP_BYTES, GROUP_MEMBERS, Member};
+    use crate::error::Result;
+
+    /// What each commit was given while callers with these bytes had waited in their order.
+    fn commits(callers: Vec<(bool, usize)>) -> Vec<Vec<usize>> {
+        let (group, commits) = (CommitGroup::default(), Mutex::new(Vec::new()));
+        let apply = |members: Vec<usize>| -> Vec<Result<()>> {
+            let answers = members.iter().map(|_| Ok(())).collect();
+            commits.lock().unwrap().push(members);
+            answers
+        };
+        std::thread::scope(|scope| {
+            let lead = group.lead();
+            for (number, (durable, bytes)) in callers.into_iter().enumerate() {
+                let (group, apply) = (&group, &apply);
+                let member = Member::new(number, durable, bytes);
+                scope.spawn(move || group.wait(member, apply).unwrap());
+                let deadline = Instant::now() + Duration::from_secs(60);
+                while group.waiting() <= number {
+                    assert!(Instant::now() < deadline, "caller {number} never waited");
+                    std::thread::yield_now();
+                }
+            }
+            drop(lead);
+        });
+        assert!(group.lock().places.is_empty() && group.lock().is_free());
+        commits.into_inner().unwrap()
+    }
+
+    /// Callers join the next commit in the order they came, up to its limits.
+    #[test]
+    fn groups_have_limits() {
+        let callers = vec![(true, 1); GROUP_MEMBERS + 3];
+        let all: Vec<_> = (0..GROUP_MEMBERS + 3).collect();
+        let (first, second) = all.split_at(GROUP_MEMBERS);
+        assert_eq!(commits(callers), [first, second]);
+        let half = GROUP_BYTES / 2;
+        let sizes = [half, half, 1, GROUP_BYTES + 1, 1];
+        let found = commits(sizes.map(|bytes| (true, bytes)).to_vec());
+        assert_eq!(found, [vec![0, 1], vec![2], vec![3], vec![4]]);
+    }
+
+    #[test]
+    fn quick_ones_first() {
+        let callers = [true, false, true, false].map(|durable| (durable, 1));
+        assert_eq!(commits(callers.to_vec()), [vec![1, 3], vec![0, 2]]);
+    }
+
+    /// Two callers that hand the lead to each other let a third one in between.
+    #[test]
+    fn oldest_caller_leads() {
+        let (group, done) = (CommitGroup::<()>::default(), AtomicBool::new(false));
+        let turns = std::thread::scope(|scope| {
+            let busy = [(); 2].map(|()| {
+                scope.spawn(|| {
+                    let turns = (0..200_000).take_while(|_| {
+                        drop(group.lead());
+                        !done.load(Ordering::Acquire)
+                    });
+                    turns.count()
+                })
+            });
+            for durable in [false, true] {
+                for _ in 0..50 {
+                    let member = Member::new((), durable, 1);
+                    group
+                        .wait(member, |members| vec![Ok(()); members.len()])
+                        .unwrap();
+                }
+            }
+            done.store(true, Ordering::Release);
+            busy.map(|busy| busy.join().unwrap())
+        });
+        assert!(
+            turns.iter().any(|turns| *turns < 200_000),
+            "nobody else got the lead"
+        );
+    }
+}
