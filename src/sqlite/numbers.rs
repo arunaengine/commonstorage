@@ -6,12 +6,11 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::sync::{PoisonError, RwLock, RwLockReadGuard};
 
-use crate::config::Durability;
 use crate::error::Result;
 
-/// Every bound is a multiple of this, and no number that is stored as itself is one.
+/// Every bound is a multiple of this, and no number of a commit is one.
 const COVERED: u64 = 1024;
-/// Commits that store their number after a reader has met a quick one.
+/// Commits that store their number after it was asked for.
 const NUMBERED: u32 = 64;
 /// How often a reader looks whether a quick commit has ended, and how often it starts again when
 /// one came in between, before it keeps them out.
@@ -28,11 +27,11 @@ pub(crate) struct Numbers {
     /// Whether a commit runs that stores its number. It may wait for the disk, so nobody waits
     /// for it, and a reader finds in the file whether it is there.
     numbered: AtomicBool,
-    /// Whether a reader has met a quick commit.
-    met: AtomicBool,
+    /// Whether the next commits have to store their number.
+    wanted: AtomicBool,
 }
 
-/// How the next commit is numbered.
+/// The number of a commit.
 #[derive(Clone, Copy)]
 pub(crate) struct Number {
     pub(crate) sequence: u64,
@@ -40,12 +39,9 @@ pub(crate) struct Number {
     pub(crate) stored: bool,
 }
 
-/// Chooses how commits are numbered, for the one that writes.
+/// Commits that still have to store their number, for the one that writes.
 #[derive(Default)]
-pub(crate) struct Numbering {
-    /// Commits that still store their number although they are quick.
-    left: u32,
-}
+pub(crate) struct Numbering(u32);
 
 impl Numbers {
     pub(crate) fn new(last: u64) -> Self {
@@ -54,8 +50,15 @@ impl Numbers {
             quick: AtomicU64::new(0),
             turn: RwLock::default(),
             numbered: AtomicBool::new(false),
-            met: AtomicBool::new(false),
+            // The first commit begins the log.
+            wanted: AtomicBool::new(true),
         }
+    }
+
+    /// Has to be called before the log is copied. The first commit after a full copy begins the
+    /// log again and syncs its start, so it must not pass as quick.
+    pub(crate) fn expect_sync(&self) {
+        self.wanted.store(true, Ordering::SeqCst);
     }
 
     /// The number of the last visible commit, or `None` while only the file can tell it.
@@ -95,7 +98,7 @@ impl Numbers {
                 if self.quick.load(Ordering::Acquire) == before {
                     break 'fixed (last, was_quiet);
                 }
-                self.met.store(true, Ordering::Relaxed);
+                self.wanted.store(true, Ordering::Relaxed);
             }
             let _turn = self.wait();
             let (was_quiet, last) = (quiet(), self.last.load(Ordering::Acquire));
@@ -151,26 +154,21 @@ impl Numbers {
     }
 }
 
+/// The number of the commit after `last` that holds the writes of `count` callers.
+pub(crate) fn next_number(last: u64, count: u64) -> u64 {
+    let next = last + count;
+    next + u64::from(next.is_multiple_of(COVERED))
+}
+
 impl Numbering {
-    /// The number of the commit after `last` that holds the writes of `count` callers.
-    pub(crate) fn next(
-        &mut self,
-        numbers: &Numbers,
-        last: u64,
-        count: u64,
-        durability: Durability,
-    ) -> Number {
-        if numbers.met.swap(false, Ordering::Relaxed) {
-            self.left = NUMBERED;
+    /// Whether the commit that is about to end may leave a bound.
+    pub(crate) fn takes_bound(&mut self, numbers: &Numbers) -> bool {
+        if numbers.wanted.swap(false, Ordering::SeqCst) {
+            self.0 = NUMBERED;
         }
-        let stored = durability > Durability::Buffer || self.left > 0;
-        self.left = self.left.saturating_sub(1);
-        let sequence = last + count;
-        let sequence = match stored && sequence.is_multiple_of(COVERED) {
-            true => sequence + 1,
-            false => sequence,
-        };
-        Number { sequence, stored }
+        let free = self.0 == 0;
+        self.0 = self.0.saturating_sub(1);
+        free
     }
 }
 
@@ -187,63 +185,67 @@ impl Number {
 
 #[cfg(test)]
 mod tests {
-    use super::{COVERED, NUMBERED, Number, Numbering, Numbers};
-    use crate::Durability::{Buffer, SyncAll};
+    use super::{COVERED, NUMBERED, Number, Numbering, Numbers, next_number};
 
     #[test]
     fn bounds_stay_apart() {
         let (mut last, mut file) = (COVERED - 3, COVERED - 3);
-        let (numbers, mut numbering) = (Numbers::new(last), Numbering::default());
         for step in 0..3 * COVERED {
-            let durability = if step % 7 == 0 { SyncAll } else { Buffer };
-            let number = numbering.next(&numbers, last, 1, durability);
-            assert!(number.sequence > last);
-            assert_eq!(number.stored, durability == SyncAll);
+            let number = Number {
+                sequence: next_number(last, 1),
+                stored: step % 7 == 0,
+            };
+            assert!(number.sequence > last && !number.sequence.is_multiple_of(COVERED));
             file = number.in_file(file);
             assert!(file >= number.sequence, "a crash would go back");
+            assert_eq!(number.stored, file == number.sequence);
             assert_eq!(number.stored, !file.is_multiple_of(COVERED));
-            assert!(!number.stored || file == number.sequence);
             last = number.sequence;
         }
+        assert_eq!(next_number(COVERED - 5, 5), COVERED + 1);
         let quick = |sequence| Number {
             sequence,
             stored: false,
         };
         assert_eq!(quick(COVERED + 1).in_file(2 * COVERED), 2 * COVERED);
+        // Only a copy that begins with such a number has one.
         assert_eq!(quick(COVERED).in_file(COVERED), COVERED);
-        let stored = numbering.next(&numbers, COVERED - 1, 1, SyncAll);
-        assert_eq!(
-            stored.in_file(0),
-            COVERED + 1,
-            "no number passes as a bound"
-        );
     }
 
     /// A reader that meets a quick commit starts again, and the next commits store their number.
+    /// So do those after a copy of the log.
     #[test]
     fn crossed_reader_repeats() {
         let (numbers, mut numbering) = (Numbers::new(1), Numbering::default());
-        let mut fixed = 0;
-        let mut commit = |last| {
-            let number = numbering.next(&numbers, last, 1, Buffer);
+        let mut commit = || {
+            let sequence = numbers.last.load(super::Ordering::Relaxed) + 1;
+            let stored = !numbering.takes_bound(&numbers);
+            let number = Number { sequence, stored };
             numbers.show(number, || Ok(())).unwrap();
-            number.stored
+            stored
         };
+        let mut numbered = || (0..200).take_while(|_| commit()).count();
+        assert_eq!(
+            numbered(),
+            NUMBERED as usize,
+            "the first commits begin the log"
+        );
+        let last = numbers.last().unwrap();
+        let mut fixed = 0;
         let fix = || {
             fixed += 1;
-            assert_eq!(commit(fixed), fixed == 2);
+            assert_eq!(commit(), fixed == 2);
             Ok(())
         };
         // The second commit is in the state that was fixed, and the file tells so.
-        assert_eq!(numbers.of_state(fix, || Ok(3)).unwrap(), 3);
+        assert_eq!(numbers.of_state(fix, || Ok(last + 2)).unwrap(), last + 2);
         assert_eq!(fixed, 2);
-        assert_eq!(numbers.last(), Some(3));
-        for last in 3..NUMBERED.into() {
-            assert!(commit(last), "{last}");
-        }
-        let quick = (100..103).filter(|last| !commit(*last)).count();
-        assert!(quick > 0, "commits are quick again");
+        assert_eq!(numbers.last(), Some(last + 2));
+        let mut numbered = || (0..200).take_while(|_| commit()).count();
+        assert_eq!(numbered(), NUMBERED as usize - 1);
+        numbers.expect_sync();
+        assert_eq!(numbered(), NUMBERED as usize);
         let state = numbers.of_state(|| Ok(()), || panic!("nothing was committed meanwhile"));
-        assert_eq!(state.unwrap(), 103);
+        assert_eq!(state.unwrap(), numbers.last().unwrap());
     }
 }

@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use commonstorage::{
     Database, Durability, Keyspace, OpenOptions, Readable, Rows, Snapshot, WriteTransaction,
@@ -135,6 +136,57 @@ pub fn sequence_names_state(place: &Place) {
         assert_eq!(*all.entry(sequence).or_insert(number), number);
     }
     assert!(all.values().is_sorted());
+}
+
+/// Neither a snapshot nor a transaction nor a batch waits at its start for the disk, whatever
+/// is written or tidied up meanwhile.
+pub fn starts_never_wait(place: &Place) {
+    let database = place.open();
+    let (table, other) = (rows(&database, "rows"), rows(&database, "other"));
+    table.insert("key", "row").unwrap();
+    let started = Instant::now();
+    database.sync(Durability::SyncAll).unwrap();
+    let sync = started.elapsed();
+    assert!(
+        sync >= Duration::from_millis(50),
+        "the disk is too fast: {sync:?}"
+    );
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let readers = [(); 3].map(|()| {
+            scope.spawn(|| {
+                let mut longest = Duration::ZERO;
+                while !done.load(Ordering::Acquire) {
+                    let started = Instant::now();
+                    let snapshot = database.snapshot();
+                    let transaction = database.transaction().unwrap();
+                    drop(database.batch());
+                    longest = longest.max(started.elapsed());
+                    assert!(snapshot.contains_key(&table, "key").unwrap());
+                    drop(transaction);
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+                longest
+            })
+        });
+        for round in 0..6_u32 {
+            for number in 0..100_u32 {
+                table.insert(number.to_be_bytes(), "row").unwrap();
+            }
+            let mut batch = database.batch().durability(Durability::SyncAll);
+            batch.insert(&other, round.to_be_bytes(), vec![7_u8; 300_000]);
+            batch.commit().unwrap();
+            table.insert("large", vec![7_u8; 2_000_000]).unwrap();
+            other.flush().unwrap();
+            table.release_journal().unwrap();
+            table.insert("key", "again").unwrap();
+            database.trim_journal().unwrap();
+        }
+        done.store(true, Ordering::Release);
+        for longest in readers.map(|reader| reader.join().unwrap()) {
+            assert!(longest < sync / 2, "a start took {longest:?} of {sync:?}");
+        }
+    });
 }
 
 /// Readers beside a writer always find both rows of a commit with the same value.

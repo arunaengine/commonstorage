@@ -11,7 +11,7 @@ use rusqlite::Connection;
 use crate::buffered::Applier;
 use crate::engine::{Engine, KeyBounds, Reader, Table, Writer};
 use crate::sqlite::Sqlite;
-use crate::sqlite::pool::{SqliteSnapshot, run};
+use crate::sqlite::pool::{SqliteSnapshot, read_sequence, run};
 use crate::sqlite::table::{SqliteTable, checksum};
 use crate::{
     Database, DatabaseKind, Durability, ErrorKind, Keyspace, KeyspaceOptions, OpenOptions,
@@ -329,6 +329,33 @@ fn parked_state_serves() {
     assert!(!parked());
     put(&adapter, &table, 0, vec![2]).unwrap();
     assert!(adapter.journal_bytes().unwrap() <= 1 << 20);
+}
+
+/// Readers wait for a commit that leaves only a bound in the file. So one that syncs the start
+/// of the log or is long stores its number, although it has no durability.
+#[test]
+fn waiting_commits_numbered() {
+    let place = Place::new();
+    let adapter = place.adapter();
+    let table = table(&adapter);
+    let stored = || {
+        let (numbers, sequence) = (&adapter.0.journal.numbers, adapter.sequence().unwrap());
+        adapter.0.pool.read(numbers, read_sequence).unwrap() == sequence
+    };
+    let put = |bytes: usize| {
+        put(&adapter, &table, 1, vec![1; bytes]).unwrap();
+        stored()
+    };
+    assert!(put(1), "the first commit begins the log");
+    let settle = || assert!((0..100).any(|_| !put(1)), "short commits are quick");
+    settle();
+    assert!(put(100_000), "a long commit");
+    assert!(!put(1));
+    adapter.trim_journal().unwrap();
+    assert!(put(1), "the first commit after a copy");
+    settle();
+    table.clear().unwrap();
+    assert!(stored(), "a clear can be long");
 }
 
 /// Nobody has to ask for the space of a cleared keyspace, and older snapshots keep its rows.

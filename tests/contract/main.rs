@@ -144,5 +144,6 @@ contract! {
     ],
     slow: [
         groups::synced_before_visible,
+        snapshots::starts_never_wait,
     ]
 }

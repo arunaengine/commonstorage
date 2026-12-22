@@ -10,8 +10,11 @@ use crate::config::Durability;
 use crate::error::{Error, ErrorKind, Result};
 use crate::sqlite::errors::named_error;
 use crate::sqlite::journal::{Journal, VACUUM_PAGES};
-use crate::sqlite::numbers::{Number, Numbering};
+use crate::sqlite::numbers::{Number, Numbering, next_number};
 use crate::sqlite::pool::{read_sequence, run};
+
+/// The most bytes of a commit that readers may wait for.
+const QUICK_BYTES: usize = 64 << 10;
 
 /// The only connection that changes rows.
 pub(crate) struct WriteConnection {
@@ -81,26 +84,40 @@ impl<'a> WriterTurn<'a> {
     }
 
     /// The number of the next commit, which holds the writes of `count` callers.
-    pub(crate) fn next(&mut self, count: usize, durability: Durability) -> Number {
-        let writer = &mut *self.writer;
-        let numbers = &self.journal.numbers;
-        (writer.numbering).next(numbers, writer.sequence, count as u64, durability)
+    pub(crate) fn next(&self, count: usize) -> u64 {
+        next_number(self.writer.sequence, count as u64)
     }
 
-    /// Runs `work` and sets the number in one commit. Except for a commit that failed on the
-    /// disk, an error means that nothing has changed.
+    /// Runs `work`, which writes about `bytes`, and sets the sequence in one commit. Except for a
+    /// commit that failed on the disk, an error means that nothing has changed.
     pub(crate) fn commit(
         &mut self,
         durability: Durability,
-        number: Number,
+        sequence: u64,
+        bytes: usize,
         work: impl FnOnce(&Connection) -> Result<()>,
     ) -> Result<()> {
-        let stored = number.in_file(self.writer.stored);
-        let ready = self.prepare(durability, stored, work);
-        if let Err(error) = ready {
-            self.roll_back();
-            return Err(self.journal.pass(error));
-        }
+        // Readers wait for a commit without its number, so it must be a short one.
+        let quick = durability == Durability::Buffer && bytes <= QUICK_BYTES;
+        let ready = self.prepare(durability, work).and_then(|()| {
+            let writer = &mut *self.writer;
+            // Asked last, since the log may have been copied meanwhile.
+            let stored = !(quick && writer.numbering.takes_bound(&self.journal.numbers));
+            let number = Number { sequence, stored };
+            let in_file = number.in_file(writer.stored);
+            if in_file != writer.stored {
+                writer.store(in_file)?;
+            }
+            self.journal.check()?;
+            Ok((number, in_file))
+        });
+        let (number, in_file) = match ready {
+            Ok(ready) => ready,
+            Err(error) => {
+                self.roll_back();
+                return Err(self.journal.pass(error));
+            }
+        };
         let commit = || run(&self.writer.connection, "COMMIT");
         if let Err(error) = self.journal.numbers.show(number, commit) {
             self.roll_back();
@@ -110,8 +127,8 @@ impl<'a> WriterTurn<'a> {
                 _ => self.journal.fail(error),
             });
         }
-        self.writer.sequence = number.sequence;
-        self.writer.stored = stored;
+        self.writer.sequence = sequence;
+        self.writer.stored = in_file;
         self.note_length();
         if self.journal.check().is_err() {
             // The log may have a hole before this commit, which ends it for a recovery.
@@ -126,17 +143,12 @@ impl<'a> WriterTurn<'a> {
     fn prepare(
         &mut self,
         durability: Durability,
-        stored: u64,
         work: impl FnOnce(&Connection) -> Result<()>,
     ) -> Result<()> {
         self.set_durable(durability > Durability::Buffer)?;
         let connection = &self.writer.connection;
         run(connection, "BEGIN IMMEDIATE")?;
-        work(connection)?;
-        if stored != self.writer.stored {
-            self.writer.store(stored)?;
-        }
-        self.journal.check()
+        work(connection)
     }
 
     fn set_durable(&mut self, durable: bool) -> Result<()> {

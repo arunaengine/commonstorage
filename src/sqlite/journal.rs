@@ -190,6 +190,7 @@ impl Journal {
     fn checkpoint(&self, mode: CheckpointMode) -> Result<(u32, u32)> {
         let copier = lock(&self.copier);
         self.check()?;
+        self.numbers.expect_sync();
         let count = |frames| u32::try_from(frames).unwrap_or(0);
         match copier.wal_checkpoint_v2(DEFAULT_NAME, mode) {
             Ok((frames, copied)) => Ok((count(frames), count(copied))),
