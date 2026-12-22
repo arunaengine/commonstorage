@@ -605,8 +605,10 @@ mod tests {
 
     use crate::buffered::Applier;
     use crate::engine::{AnyKeyspace, Engine, Writer};
-    use crate::fjall::{Fjall, FjallTable, PINNED_BYTES};
-    use crate::{Database, DatabaseKind, Keyspace, KeyspaceOptions, OpenOptions, Readable};
+    use crate::fjall::{FLUSH_POLL, Fjall, FjallTable, PINNED_BYTES};
+    use crate::{
+        Database, DatabaseKind, Durability, Keyspace, KeyspaceOptions, OpenOptions, Readable,
+    };
 
     fn open(folder: &Path) -> (Database, Keyspace) {
         let options = OpenOptions::new();
@@ -702,6 +704,32 @@ mod tests {
         assert!(after.sequence() > before);
     }
 
+    /// Everything that changes the database or syncs its log waits for a commit that runs.
+    #[test]
+    fn changes_wait_turn() {
+        let folder = tempfile::tempdir().unwrap();
+        let (database, table) = open(folder.path());
+        table.insert("key", "row").unwrap();
+        let changes: [&(dyn Fn() -> crate::Result<()> + Sync); 5] = [
+            &|| table.clear(),
+            &|| table.release_journal(),
+            &|| table.flush(),
+            &|| database.raise_sequence(1_000),
+            &|| database.sync(Durability::SyncData),
+        ];
+        std::thread::scope(|scope| {
+            let lead = adapter(&database, &table).database.0.log.lead();
+            let changes = changes.map(|change| scope.spawn(change));
+            std::thread::sleep(FLUSH_POLL * 20);
+            let early = changes.iter().filter(|change| change.is_finished());
+            assert_eq!(early.count(), 0);
+            drop(lead);
+            for change in changes {
+                change.join().unwrap().unwrap();
+            }
+        });
+    }
+
     /// Without transactions a reader of the latest rows may rely on their order, so commits that
     /// write the same key are applied one after another.
     #[test]
@@ -773,7 +801,7 @@ mod tests {
         use std::sync::mpsc;
         use std::time::Duration;
 
-        use crate::{Durability, ErrorKind};
+        use crate::ErrorKind;
         use fjall::AbstractTree;
 
         let folder = tempfile::tempdir().unwrap();
