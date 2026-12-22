@@ -1,0 +1,494 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! What the contract leaves open: the stored layout, the log, free space, damage and the lock.
+
+use std::fs::File;
+use std::ops::Bound;
+use std::path::PathBuf;
+
+use byteview::ByteView;
+use rusqlite::Connection;
+
+use crate::engine::{Engine, KeyBounds, Reader, Table, Writer};
+use crate::sqlite::Sqlite;
+use crate::sqlite::pool::{SqliteSnapshot, run};
+use crate::sqlite::table::{SqliteTable, checksum};
+use crate::{
+    Database, DatabaseKind, Durability, ErrorKind, Keyspace, KeyspaceOptions, OpenOptions,
+    Readable, Result,
+};
+
+const ALL: KeyBounds<'static> = (Bound::Unbounded, Bound::Unbounded);
+
+/// A folder for one database, removed when the test ends.
+struct Place(tempfile::TempDir);
+
+impl Place {
+    fn new() -> Self {
+        Self(tempfile::tempdir().unwrap())
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.0.path().join(name)
+    }
+
+    fn open(&self) -> Database {
+        self.try_open().unwrap()
+    }
+
+    fn try_open(&self) -> Result<Database> {
+        Database::open(DatabaseKind::Sqlite, self.0.path(), OpenOptions::new())
+    }
+
+    /// Opens the adapter itself, to look at its parts.
+    fn adapter(&self) -> Sqlite {
+        let options = OpenOptions::new().journal_bytes(1);
+        Sqlite::open(self.0.path(), &options).unwrap()
+    }
+
+    /// Opens the file of a closed database as any other program would.
+    fn plain(&self) -> Connection {
+        Connection::open(self.file("database.sqlite")).unwrap()
+    }
+}
+
+fn rows(database: &Database, name: &str) -> Keyspace {
+    (database.keyspace(name, KeyspaceOptions::default())).unwrap()
+}
+
+fn table(adapter: &Sqlite) -> SqliteTable {
+    (adapter.open_keyspace("rows", &KeyspaceOptions::default())).unwrap()
+}
+
+fn put(adapter: &Sqlite, table: &SqliteTable, key: u32, value: Vec<u8>) -> Result<()> {
+    let mut batch = adapter.batch()?;
+    batch.insert(table, key.to_be_bytes().into(), value.into());
+    batch.commit(Durability::Buffer)
+}
+
+/// Stored files must stay readable, so none of this may change without a new layout number.
+#[test]
+fn stored_layout_fixed() {
+    assert_eq!(checksum(b"key", b"value"), 1_518_060_798);
+    assert_eq!(checksum(b"k", &[b'x'; 300]), -1_038_632_812);
+    let place = Place::new();
+    let database = place.open();
+    rows(&database, "Some rows").insert("key", "value").unwrap();
+    let small = KeyspaceOptions::default().small_rows(true);
+    database.keyspace("small", small).unwrap();
+    drop(database);
+    let plain = place.plain();
+    let number = |name| plain.pragma_query_one::<i64>(None, name).unwrap();
+    assert_eq!(number("application_id"), 0x4353_544F);
+    assert_eq!(number("user_version"), 1);
+    assert_eq!(number("page_size"), 4096);
+    assert_eq!(number("auto_vacuum"), 2);
+    let text = |sql: &str| plain.query_row(sql, [], |row| row.get::<_, String>(0));
+    let catalog = "SELECT group_concat(id || name || table_name || small_rows) FROM keyspaces";
+    assert_eq!(
+        text(catalog).unwrap(),
+        "1Some rowsk1_Some_rows0,3smallk3_small1"
+    );
+    let row = "SELECT hex(key) || hex(value) || checksum FROM k1_Some_rows";
+    assert_eq!(text(row).unwrap(), "6B657976616C75651518060798");
+    let sequence = "SELECT CAST(sequence AS TEXT) FROM database WHERE id=0";
+    assert_eq!(text(sequence).unwrap(), "3");
+    let layout = "SELECT sql FROM sqlite_schema WHERE name='k3_small'";
+    assert!(text(layout).unwrap().ends_with("WITHOUT ROWID"));
+}
+
+#[test]
+fn odd_names_apart() {
+    let place = Place::new();
+    let long = "n".repeat(255);
+    let names = [
+        "later",
+        "Later",
+        "a\"b",
+        "a'b",
+        "sqlite_master",
+        "ä\0ö",
+        long.as_str(),
+    ];
+    for reopened in [false, true] {
+        let database = place.open();
+        for name in names {
+            let table = rows(&database, name);
+            assert_eq!(table.iter().count(), usize::from(reopened), "{name}");
+            table.insert("key", name).unwrap();
+        }
+        for name in names {
+            let stored = rows(&database, name).get("key").unwrap();
+            assert_eq!(stored, Some(name.into()));
+        }
+    }
+}
+
+/// A wrong hint makes a keyspace slow and never wrong.
+#[test]
+fn small_rows_agree() {
+    let place = Place::new();
+    for reopened in [false, true] {
+        let database = place.open();
+        let small = KeyspaceOptions::default().small_rows(!reopened);
+        let small = database.keyspace("small", small).unwrap();
+        let mixed = rows(&database, "mixed");
+        for table in [&small, &mixed] {
+            for number in 0..600_u32 {
+                let size = if number % 100 == 0 { 9_000 } else { 20 };
+                let value = vec![u8::from(reopened); size];
+                table.insert(number.to_be_bytes(), value).unwrap();
+            }
+            for number in (0..600_u32).step_by(3) {
+                table.remove(number.to_be_bytes()).unwrap();
+            }
+        }
+        let read = |table: &Keyspace, reverse: bool| -> Vec<(ByteView, ByteView)> {
+            let bounds = 7_u32.to_be_bytes()..=555_u32.to_be_bytes();
+            let range = table.range(bounds);
+            match reverse {
+                true => range.rev().map(|row| row.into_inner().unwrap()).collect(),
+                false => range.map(|row| row.into_inner().unwrap()).collect(),
+            }
+        };
+        for reverse in [false, true] {
+            let found = read(&small, reverse);
+            assert_eq!(found.len(), 366);
+            assert!(found == read(&mixed, reverse));
+        }
+    }
+}
+
+/// Every read finds its rows through the keys and never sorts or passes other rows.
+#[test]
+fn reads_use_keys() {
+    let place = Place::new();
+    let adapter = place.adapter();
+    for small in [false, true] {
+        let options = KeyspaceOptions::default().small_rows(small);
+        let table = adapter.open_keyspace(&small.to_string(), &options).unwrap();
+        let explain = |connection: &Connection| {
+            for sql in table.info.reads() {
+                let mut plan = connection
+                    .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                    .unwrap();
+                let steps = plan.raw_query().mapped(|row| row.get::<_, String>(3));
+                let steps: Vec<_> = steps.map(|step| step.unwrap()).collect();
+                assert_eq!(steps.len(), 1, "{steps:?}");
+                assert!(steps[0].starts_with("SEARCH"), "{steps:?}");
+            }
+            Ok(())
+        };
+        adapter.0.pool.read(explain).unwrap();
+    }
+}
+
+#[test]
+fn many_snapshots_stay() {
+    let place = Place::new();
+    let adapter = place.adapter();
+    let table = table(&adapter);
+    let snapshots: Vec<_> = (0..200_u8)
+        .map(|number| {
+            put(&adapter, &table, 1, vec![number]).unwrap();
+            adapter.snapshot().unwrap()
+        })
+        .collect();
+    put(&adapter, &table, 1, vec![255]).unwrap();
+    adapter.trim_journal().unwrap();
+    for (number, snapshot) in (0..200_u8).zip(&snapshots) {
+        let stored = Reader::get(snapshot, &table, &1_u32.to_be_bytes()).unwrap();
+        assert_eq!(stored, Some([number].into()));
+    }
+}
+
+/// Large values are read when a caller asks for them, from the state of their range.
+#[test]
+fn late_values_fit() {
+    let place = Place::new();
+    let database = place.open();
+    let table = rows(&database, "rows");
+    let sizes = [0, 4_096, 4_097, 5_000_000];
+    let value = |size: usize| vec![size as u8 ^ 0x5A; size];
+    for size in sizes {
+        table
+            .insert((size as u32).to_be_bytes(), value(size))
+            .unwrap();
+    }
+    let keys: Vec<_> = table.iter().map(|row| row.key().unwrap()).collect();
+    assert_eq!(
+        keys,
+        sizes.map(|size| ByteView::from((size as u32).to_be_bytes()))
+    );
+    let found = table.iter().rev().map(|row| row.size().unwrap() as usize);
+    assert!(found.eq(sizes.into_iter().rev()));
+    let mut transaction = database.transaction().unwrap();
+    transaction.insert(&table, 4_097_u32.to_be_bytes(), "own");
+    let own: Vec<_> = transaction.iter(&table).collect();
+    let late: Vec<_> = table.iter().collect();
+    table.clear().unwrap();
+    for (row, size) in late.into_iter().zip(sizes) {
+        assert!(*row.into_inner().unwrap().1 == value(size));
+    }
+    for (row, size) in own.into_iter().zip(sizes) {
+        let expected = if size == 4_097 {
+            b"own".to_vec()
+        } else {
+            value(size)
+        };
+        assert!(*row.value().unwrap() == expected);
+    }
+}
+
+/// A page ends early when its rows are long, and the range goes on behind it.
+#[test]
+fn long_pages_continue() {
+    let place = Place::new();
+    let database = place.open();
+    let table = rows(&database, "rows");
+    let mut batch = database.batch();
+    for number in 0..1_500_u32 {
+        batch.insert(&table, number.to_be_bytes(), vec![1_u8; 4_000]);
+    }
+    batch.commit().unwrap();
+    let forward: Vec<_> = table.iter().map(|row| row.key().unwrap()).collect();
+    assert_eq!(forward.len(), 1_500);
+    assert!(forward.is_sorted());
+    let mut backward: Vec<_> = table.iter().rev().map(|row| row.key().unwrap()).collect();
+    backward.reverse();
+    assert!(backward == forward);
+}
+
+#[test]
+fn log_shrinks_again() {
+    const LIMIT: u64 = 1 << 20;
+    let place = Place::new();
+    let adapter = place.adapter();
+    let table = table(&adapter);
+    put(&adapter, &table, 0, vec![0]).unwrap();
+    let snapshot = adapter.snapshot().unwrap();
+    for number in 0..200 {
+        put(&adapter, &table, number, vec![1; 8_000]).unwrap();
+    }
+    adapter.0.journal.wait_idle();
+    assert!(adapter.journal_bytes().unwrap() > 2 * LIMIT);
+    let old = Reader::get(&snapshot, &table, &0_u32.to_be_bytes()).unwrap();
+    assert_eq!(old, Some([0_u8].into()));
+    drop(snapshot);
+    adapter.0.journal.wait_idle();
+    // The log starts again with the first commit after the copy.
+    put(&adapter, &table, 0, vec![2]).unwrap();
+    assert!(adapter.journal_bytes().unwrap() <= LIMIT);
+    assert_eq!(table.range(ALL).count(), 200);
+}
+
+/// Nobody has to ask for the space of a cleared keyspace, and older snapshots keep its rows.
+#[test]
+fn free_space_returns() {
+    let place = Place::new();
+    let adapter = place.adapter();
+    let table = table(&adapter);
+    for number in 0..40 {
+        let mut batch = adapter.batch().unwrap();
+        for row in 0..100_u32 {
+            let key = (number * 100 + row).to_be_bytes();
+            batch.insert(&table, key.into(), vec![7_u8; 4_000].into());
+        }
+        batch.commit(Durability::Buffer).unwrap();
+    }
+    adapter.trim_journal().unwrap();
+    let length = || place.file("database.sqlite").metadata().unwrap().len();
+    let full = length();
+    assert!(full > 16_000_000);
+    let snapshot = adapter.snapshot().unwrap();
+    table.clear().unwrap();
+    adapter.0.journal.wait_idle();
+    let old = snapshot.range(&table, ALL);
+    let old: Vec<_> = old.map(|row| row.value().unwrap()).collect();
+    assert_eq!(old.len(), 4_000);
+    assert!(old.iter().all(|value| **value == [7; 4_000]));
+    drop(snapshot);
+    adapter.trim_journal().unwrap();
+    assert!(length() < full / 3, "{} of {full}", length());
+}
+
+#[test]
+fn half_made_files() {
+    let place = Place::new();
+    for left in ["database.sqlite.new", "database.sqlite.new-journal"] {
+        std::fs::write(place.file(left), "half a database").unwrap();
+    }
+    let database = place.open();
+    rows(&database, "rows").insert("key", "row").unwrap();
+    drop(database);
+    let mut names: Vec<_> = (std::fs::read_dir(place.0.path()).unwrap())
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["database.sqlite", "lock"]);
+    let stored = rows(&place.open(), "rows").get("key").unwrap();
+    assert_eq!(stored, Some("row".into()));
+}
+
+#[test]
+fn wrong_files_refused() {
+    let failure = |change: &dyn Fn(&Place)| {
+        let place = Place::new();
+        drop(place.open());
+        change(&place);
+        place.try_open().unwrap_err().kind()
+    };
+    let set = |sql: &'static str| move |place: &Place| place.plain().execute_batch(sql).unwrap();
+    let header = |offset: usize, byte: u8| {
+        move |place: &Place| {
+            let mut bytes = std::fs::read(place.file("database.sqlite")).unwrap();
+            bytes[offset] = byte;
+            std::fs::write(place.file("database.sqlite"), bytes).unwrap();
+        }
+    };
+    let newer = failure(&set("PRAGMA user_version=2"));
+    assert_eq!(newer, ErrorKind::Unsupported);
+    // The number of the file format that SQLite itself counts.
+    assert_eq!(failure(&header(19, 3)), ErrorKind::Unsupported);
+    assert_eq!(failure(&header(0, b'x')), ErrorKind::Damaged);
+    let other = failure(&set("PRAGMA application_id=7"));
+    assert_eq!(other, ErrorKind::Damaged);
+    assert_eq!(failure(&set("DROP TABLE keyspaces")), ErrorKind::Damaged);
+    let empty = failure(&|place: &Place| {
+        File::create(place.file("database.sqlite")).unwrap();
+    });
+    assert_eq!(empty, ErrorKind::Damaged);
+    let lost = failure(&|place: &Place| {
+        std::fs::rename(
+            place.file("database.sqlite"),
+            place.file("database.sqlite-wal"),
+        )
+        .unwrap();
+    });
+    assert_eq!(lost, ErrorKind::Damaged);
+}
+
+/// A changed byte is an error for whoever reads it and for nobody else.
+#[test]
+fn changed_byte_noticed() {
+    let place = Place::new();
+    let database = place.open();
+    let table = rows(&database, "rows");
+    table.insert("large", vec![0xA7_u8; 20_000]).unwrap();
+    table.insert("small", vec![0xB3_u8; 50]).unwrap();
+    table.insert("whole", "row").unwrap();
+    drop((table, database));
+    let mut bytes = std::fs::read(place.file("database.sqlite")).unwrap();
+    for (byte, length) in [(0xA7, 1_000), (0xB3, 50)] {
+        let at = (bytes.windows(length)).position(|part| part.iter().all(|found| *found == byte));
+        bytes[at.unwrap() + length / 2] ^= 1;
+    }
+    std::fs::write(place.file("database.sqlite"), bytes).unwrap();
+    let database = place.open();
+    let table = rows(&database, "rows");
+    for key in ["large", "small"] {
+        assert_eq!(table.get(key).unwrap_err().kind(), ErrorKind::Damaged);
+    }
+    assert_eq!(table.get("whole").unwrap(), Some("row".into()));
+    let large = || table.range("large"..="large").next().unwrap();
+    assert_eq!(large().key().unwrap(), "large".into());
+    assert_eq!(large().value().unwrap_err().kind(), ErrorKind::Damaged);
+    let small = table.range("small"..).next().unwrap();
+    assert_eq!(small.key().unwrap_err().kind(), ErrorKind::Damaged);
+}
+
+/// Frames that cannot be read stand for a disk that lost them. No commit may follow, and the
+/// log stays as it is.
+#[test]
+fn failed_copy_refuses() {
+    let place = Place::new();
+    let adapter = place.adapter();
+    let table = table(&adapter);
+    put(&adapter, &table, 1, vec![1]).unwrap();
+    let log = place.file("database.sqlite-wal");
+    let handle = File::options().write(true).open(&log).unwrap();
+    handle.set_len(0).unwrap();
+    let failed = adapter.trim_journal().unwrap_err();
+    assert_eq!(failed.kind(), ErrorKind::Io);
+    let refused = put(&adapter, &table, 2, vec![2]).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Refused);
+    for durability in [Durability::Buffer, Durability::SyncAll] {
+        let refused = adapter.sync(durability).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Refused);
+    }
+    drop((table, adapter));
+    assert!(log.exists());
+}
+
+/// A full disk changes nothing, and writes go on once there is space.
+#[test]
+fn full_disk_recovers() {
+    let place = Place::new();
+    let adapter = place.adapter();
+    let table = table(&adapter);
+    let allow = |pages: i64| {
+        let turn = adapter.0.journal.writer().unwrap();
+        let set = |_: &rusqlite::Row<'_>| Ok(());
+        (turn.connection().pragma(None, "max_page_count", pages, set)).unwrap();
+    };
+    allow(20);
+    let before = adapter.sequence().unwrap();
+    let failed = put(&adapter, &table, 1, vec![1; 500_000]).unwrap_err();
+    assert_eq!(failed.kind(), ErrorKind::OutOfSpace);
+    assert!(failed.is_unapplied());
+    assert_eq!(adapter.sequence().unwrap(), before);
+    assert!(!table.contains_key(&1_u32.to_be_bytes()).unwrap());
+    allow(1_000_000);
+    put(&adapter, &table, 1, vec![1; 500_000]).unwrap();
+    let stored = table.size_of(&1_u32.to_be_bytes()).unwrap();
+    assert_eq!(stored, Some(500_000));
+    assert_eq!(adapter.sequence().unwrap(), before + 1);
+}
+
+/// SQLite ends the transaction of a snapshot after some errors. Later rows must not appear.
+#[test]
+fn ended_snapshot_fails() {
+    let place = Place::new();
+    let adapter = place.adapter();
+    let table = table(&adapter);
+    put(&adapter, &table, 1, vec![1]).unwrap();
+    let connection = adapter.0.pool.take().unwrap();
+    let snapshot = SqliteSnapshot::begin(&adapter.0, connection).unwrap();
+    let end = |connection: &Connection| run(connection, "ROLLBACK");
+    snapshot.read_table(&table.info, (), end).unwrap();
+    put(&adapter, &table, 1, vec![2]).unwrap();
+    let failed = Reader::get(&snapshot, &table, &1_u32.to_be_bytes()).unwrap_err();
+    assert_eq!(failed.kind(), ErrorKind::Io);
+}
+
+#[cfg(unix)]
+const FOREIGN_FILE: &str = "COMMONSTORAGE_FOREIGN_FILE";
+
+/// Another program cannot open the file of an open database, also not to read it.
+#[cfg(unix)]
+#[test]
+fn other_process_locked() {
+    let place = Place::new();
+    let database = place.open();
+    rows(&database, "rows").insert("key", "row").unwrap();
+    // A copy of this process would copy its locks, so the other one is started anew.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "sqlite::tests::foreign_open_fails", "--ignored"])
+        .env(FOREIGN_FILE, place.file("database.sqlite"))
+        .output()
+        .unwrap();
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{report}");
+    assert!(report.contains("1 passed"), "{report}");
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "other_process_locked runs it in a process of its own"]
+fn foreign_open_fails() {
+    let file = std::env::var_os(FOREIGN_FILE).expect("the file of an open database");
+    let connection = Connection::open(file).unwrap();
+    connection.busy_timeout(std::time::Duration::ZERO).unwrap();
+    let read = connection.query_row("SELECT sequence FROM database", [], |_| Ok(()));
+    let code = read.unwrap_err().sqlite_error_code();
+    assert_eq!(code, Some(rusqlite::ErrorCode::DatabaseBusy));
+}
