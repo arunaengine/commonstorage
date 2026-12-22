@@ -106,6 +106,7 @@ impl<C> CommitGroup<C> {
     }
 
     /// Waits for the lead and keeps it, with no commit in between, until the guard drops.
+    #[cfg(any(test, feature = "fjall", feature = "test-hooks"))]
     pub(crate) fn lead(&self) -> Lead<'_, C> {
         if let Some(lead) = self.try_lead() {
             return lead;

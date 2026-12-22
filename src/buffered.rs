@@ -12,7 +12,7 @@ use crate::config::Durability;
 use crate::database::Shared;
 use crate::engine::{Engine, KeyBounds, Reader, Table, Writer};
 use crate::error::{Error, ErrorKind, Result};
-use crate::group::{CommitGroup, Lead, Member};
+use crate::group::{CommitGroup, Member};
 use crate::overlay::Overlay;
 use crate::read::{Rows, value_size};
 
@@ -299,9 +299,9 @@ impl<T> Default for CommitLog<T> {
 
 impl<T: Table> CommitLog<T> {
     /// Waits until no commit runs and keeps all others waiting while the guard lives.
+    #[cfg(any(feature = "fjall", feature = "test-hooks"))]
     pub(crate) fn lead(&self) -> impl Drop + use<'_, T> {
-        let lead: Lead<'_, Commit<T>> = self.group.lead();
-        lead
+        self.group.lead()
     }
 
     /// Commits that wait for their turn now.
