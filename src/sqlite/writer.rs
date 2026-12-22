@@ -1,22 +1,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Commits: the one connection that changes rows, and the batches and transactions it applies.
+//! Commits: the one connection that changes rows.
 
-use std::collections::HashMap;
-use std::sync::{Arc, MutexGuard};
+use std::sync::MutexGuard;
 
-use byteview::ByteView;
 use rusqlite::wal::CheckpointMode;
 use rusqlite::{Connection, DEFAULT_NAME};
 
-use crate::buffered::{Buffered, CommitWrites};
 use crate::config::Durability;
-use crate::engine::Writer;
 use crate::error::{Error, ErrorKind, Result};
-use crate::sqlite::State;
 use crate::sqlite::errors::named_error;
 use crate::sqlite::journal::{Journal, VACUUM_PAGES};
-use crate::sqlite::pool::{SqliteSnapshot, read_sequence, run};
-use crate::sqlite::table::SqliteTable;
+use crate::sqlite::pool::{read_sequence, run};
 
 /// The only connection that changes rows.
 pub(crate) struct WriteConnection {
@@ -155,58 +149,5 @@ impl<'a> WriterTurn<'a> {
     #[cfg(test)]
     pub(crate) fn connection(&self) -> &Connection {
         &self.writer.connection
-    }
-}
-
-/// Writes that wait in memory for their commit.
-pub(crate) struct SqliteBatch {
-    state: Arc<State>,
-    writes: CommitWrites,
-}
-
-impl SqliteBatch {
-    pub(crate) fn new(state: Arc<State>) -> Self {
-        Self {
-            state,
-            writes: HashMap::new(),
-        }
-    }
-
-    fn write(&mut self, keyspace: &SqliteTable, key: ByteView, value: Option<ByteView>) {
-        let rows = self.writes.entry(keyspace.info.id).or_default();
-        Arc::make_mut(rows).insert(key, value);
-    }
-}
-
-impl Writer<SqliteTable> for SqliteBatch {
-    fn insert(&mut self, keyspace: &SqliteTable, key: ByteView, value: ByteView) {
-        self.write(keyspace, key, Some(value));
-    }
-
-    fn remove(&mut self, keyspace: &SqliteTable, key: ByteView) {
-        self.write(keyspace, key, None);
-    }
-
-    fn commit(self, durability: Durability) -> Result<()> {
-        let apply = |writes: &CommitWrites| self.state.apply(writes, durability);
-        match self.state.transactions {
-            true => self.state.commits.commit(None, self.writes, apply),
-            false => apply(&self.writes).map(drop),
-        }
-    }
-}
-
-impl Writer<SqliteTable> for Buffered<SqliteSnapshot> {
-    fn insert(&mut self, keyspace: &SqliteTable, key: ByteView, value: ByteView) {
-        self.write(keyspace.info.id, key, Some(value));
-    }
-
-    fn remove(&mut self, keyspace: &SqliteTable, key: ByteView) {
-        self.write(keyspace.info.id, key, None);
-    }
-
-    fn commit(self, durability: Durability) -> Result<()> {
-        let state = Arc::clone(self.snapshot().state());
-        self.commit_with(|writes| state.apply(writes, durability))
     }
 }

@@ -9,10 +9,10 @@ use byteview::ByteView;
 use rusqlite::{Connection, Row};
 use xxhash_rust::xxh3::Xxh3Default;
 
-use crate::buffered::{Buffered, KeyspaceId, TableSource, TableWrites};
+use crate::buffered::{KeyspaceId, Write};
 use crate::engine::{KeyBounds, Reader, Table};
 use crate::error::{Error, ErrorKind, Result};
-use crate::paged::{Page, PagedRows, PagedValue, Pair};
+use crate::paged::{Page, PageSource, PagedRows, PagedValue, Pair};
 use crate::read::Rows;
 use crate::sqlite::State;
 use crate::sqlite::errors::named_error;
@@ -209,12 +209,12 @@ impl TableInfo {
     }
 
     /// Applies the writes of one commit to this table, in the order of their keys.
-    pub(crate) fn write(&self, connection: &Connection, rows: &TableWrites) -> Result<()> {
+    pub(crate) fn write(&self, connection: &Connection, rows: &[Write]) -> Result<()> {
         let mut put = connection.prepare_cached(&self.put).map_err(named_error)?;
         let mut remove = connection
             .prepare_cached(&self.remove)
             .map_err(named_error)?;
-        for (key, value) in rows {
+        for Write { key, value, .. } in rows {
             match value {
                 Some(value) => put.execute((&**key, &**value, checksum(key, value))),
                 None => remove.execute((&**key,)),
@@ -271,6 +271,10 @@ pub(crate) struct SqliteTable {
 }
 
 impl Table for SqliteTable {
+    fn id(&self) -> KeyspaceId {
+        self.info.id
+    }
+
     fn name(&self) -> &str {
         &self.info.name
     }
@@ -347,33 +351,30 @@ impl Reader<SqliteTable> for SqliteSnapshot {
     }
 
     fn range(&self, keyspace: &SqliteTable, bounds: KeyBounds<'_>) -> Rows {
-        let source = TableSource {
+        let source = TableRows {
             snapshot: self.clone(),
-            keyspace: keyspace.info.id,
+            table: Arc::clone(&keyspace.info),
         };
         Rows::paged(PagedRows::new(source, bounds))
     }
 }
 
-impl Reader<SqliteTable> for Buffered<SqliteSnapshot> {
-    fn sequence(&self) -> u64 {
-        Buffered::sequence(self)
+/// A keyspace of a snapshot as a source of pages.
+struct TableRows {
+    snapshot: SqliteSnapshot,
+    table: Arc<TableInfo>,
+}
+
+impl PageSource for TableRows {
+    fn page(&self, bounds: KeyBounds<'_>, reverse: bool, limit: usize) -> Result<Page> {
+        let absent = Page::of(Vec::new(), limit);
+        (self.snapshot).read_table(&self.table, absent, |connection| {
+            self.table.page(connection, bounds, reverse, limit)
+        })
     }
 
-    fn get(&self, keyspace: &SqliteTable, key: &[u8]) -> Result<Option<ByteView>> {
-        self.read(keyspace.info.id, key)
-    }
-
-    fn contains_key(&self, keyspace: &SqliteTable, key: &[u8]) -> Result<bool> {
-        self.size(keyspace.info.id, key).map(|size| size.is_some())
-    }
-
-    fn size_of(&self, keyspace: &SqliteTable, key: &[u8]) -> Result<Option<u32>> {
-        self.size(keyspace.info.id, key)
-    }
-
-    fn range(&self, keyspace: &SqliteTable, bounds: KeyBounds<'_>) -> Rows {
-        let source = self.source(keyspace.info.id, bounds);
-        Rows::paged(PagedRows::new(source, bounds))
+    fn value(&self, key: &[u8]) -> Result<Option<ByteView>> {
+        let read = |connection: &Connection| self.table.get(connection, key);
+        self.snapshot.read_table(&self.table, None, read)
     }
 }

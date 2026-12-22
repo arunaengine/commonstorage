@@ -61,8 +61,8 @@ fn table(adapter: &Sqlite) -> SqliteTable {
 
 fn put(adapter: &Sqlite, table: &SqliteTable, key: u32, value: Vec<u8>) -> Result<()> {
     let mut batch = adapter.batch()?;
-    batch.insert(table, key.to_be_bytes().into(), value.into());
-    batch.commit(Durability::Buffer)
+    batch.write(table, key.to_be_bytes().into(), Some(value.into()));
+    batch.apply().map(drop)
 }
 
 /// Stored files must stay readable, so none of this may change without a new layout number.
@@ -291,9 +291,9 @@ fn free_space_returns() {
         let mut batch = adapter.batch().unwrap();
         for row in 0..100_u32 {
             let key = (number * 100 + row).to_be_bytes();
-            batch.insert(&table, key.into(), vec![7_u8; 4_000].into());
+            batch.write(&table, key.into(), Some(vec![7_u8; 4_000].into()));
         }
-        batch.commit(Durability::Buffer).unwrap();
+        batch.apply().unwrap();
     }
     adapter.trim_journal().unwrap();
     let length = || place.file("database.sqlite").metadata().unwrap().len();

@@ -3,13 +3,9 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use byteview::ByteView;
 use rusqlite::Connection;
 
-use crate::buffered::{BaseSnapshot, KeyspaceId};
-use crate::engine::KeyBounds;
 use crate::error::{Error, ErrorKind, Result};
-use crate::paged::Page;
 use crate::sqlite::State;
 use crate::sqlite::errors::named_error;
 use crate::sqlite::files::{Files, Role};
@@ -38,10 +34,6 @@ impl SqliteSnapshot {
         })))
     }
 
-    pub(crate) fn state(&self) -> &Arc<State> {
-        &self.0.state
-    }
-
     pub(crate) fn sequence(&self) -> u64 {
         self.0.sequence
     }
@@ -65,31 +57,6 @@ impl SqliteSnapshot {
                 Err(Error::new(ErrorKind::Io, message))
             }
         }
-    }
-}
-
-impl BaseSnapshot for SqliteSnapshot {
-    fn read(&self, keyspace: KeyspaceId, key: &[u8]) -> Result<Option<ByteView>> {
-        let table = self.0.state.table(keyspace)?;
-        self.read_table(&table, None, |connection| table.get(connection, key))
-    }
-
-    fn size(&self, keyspace: KeyspaceId, key: &[u8]) -> Result<Option<u32>> {
-        let table = self.0.state.table(keyspace)?;
-        self.read_table(&table, None, |connection| table.size(connection, key))
-    }
-
-    fn page(
-        &self,
-        keyspace: KeyspaceId,
-        bounds: KeyBounds<'_>,
-        reverse: bool,
-        limit: usize,
-    ) -> Result<Page> {
-        let table = self.0.state.table(keyspace)?;
-        self.read_table(&table, Page::of(Vec::new(), limit), |connection| {
-            table.page(connection, bounds, reverse, limit)
-        })
     }
 }
 

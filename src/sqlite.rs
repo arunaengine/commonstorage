@@ -11,13 +11,13 @@ mod table;
 mod tests;
 mod writer;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::Path;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::thread::JoinHandle;
 
-use crate::buffered::{Buffered, CommitLog, CommitWrites, KeyspaceId};
+use crate::buffered::{Applier, Batch, Buffered, CommitLog, Writes};
 use crate::config::{Durability, KeyspaceOptions, OpenOptions, Strengths};
 use crate::engine::Engine;
 use crate::error::{Error, ErrorKind, Result};
@@ -25,7 +25,6 @@ use crate::sqlite::files::{Files, Role};
 use crate::sqlite::journal::Journal;
 use crate::sqlite::pool::{Pool, SqliteSnapshot, read_sequence, run};
 use crate::sqlite::table::{SqliteTable, TableInfo};
-use crate::sqlite::writer::SqliteBatch;
 
 /// Older releases can damage a file while one connection writes and another copies the log.
 const OLDEST_VERSION: i32 = 3_051_003;
@@ -40,19 +39,12 @@ pub(crate) struct Sqlite(Arc<State>);
 /// The parts close in this order: readers, the log with its writer, and last the lock.
 pub(crate) struct State {
     pool: Pool,
-    tables: RwLock<Tables>,
-    commits: Arc<CommitLog>,
-    transactions: bool,
+    tables: RwLock<BTreeMap<String, Arc<TableInfo>>>,
+    commits: Arc<CommitLog<SqliteTable>>,
     files: Arc<Files>,
     journal: Arc<Journal>,
     thread: Option<JoinHandle<()>>,
     _lock: File,
-}
-
-#[derive(Default)]
-struct Tables {
-    names: BTreeMap<String, Arc<TableInfo>>,
-    ids: HashMap<KeyspaceId, Arc<TableInfo>>,
 }
 
 impl Sqlite {
@@ -66,10 +58,9 @@ impl Sqlite {
         files.create_missing()?;
         let cache_bytes = (options.cache_bytes.unwrap_or(0) / 4).max(WRITER_CACHE);
         let writer = files.open_writer(cache_bytes)?;
-        let mut tables = Tables::default();
-        for table in TableInfo::load(&writer)? {
-            tables.add(Arc::new(table));
-        }
+        let tables = TableInfo::load(&writer)?.into_iter();
+        let tables = tables.map(|table| (table.name.clone(), Arc::new(table)));
+        let tables = tables.collect();
         let copier = files.connect(Role::Copier)?;
         // A connection that has read nothing yet does not know that there is a log to copy.
         read_sequence(&copier)?;
@@ -84,7 +75,6 @@ impl Sqlite {
             pool: Pool::new(Arc::clone(&files)),
             tables: RwLock::new(tables),
             commits: Arc::default(),
-            transactions: options.transactions,
             files,
             journal,
             thread: Some(thread),
@@ -103,32 +93,11 @@ impl Sqlite {
 impl State {
     fn find(&self, name: &str) -> Option<Arc<TableInfo>> {
         let tables = self.tables.read().unwrap_or_else(PoisonError::into_inner);
-        tables.names.get(name).cloned()
-    }
-
-    fn table(&self, id: KeyspaceId) -> Result<Arc<TableInfo>> {
-        let tables = self.tables.read().unwrap_or_else(PoisonError::into_inner);
-        let table = tables.ids.get(&id).cloned();
-        table.ok_or_else(|| Error::deleted(&id.to_string()))
+        tables.get(name).cloned()
     }
 
     fn snapshot(self: &Arc<Self>) -> Result<SqliteSnapshot> {
         SqliteSnapshot::begin(self, self.pool.take()?)
-    }
-
-    /// Commits `writes` and returns the number of the commit.
-    fn apply(&self, writes: &CommitWrites, durability: Durability) -> Result<u64> {
-        let mut tables = Vec::with_capacity(writes.len());
-        for (id, rows) in writes {
-            tables.push((self.table(*id)?, rows));
-        }
-        tables.sort_unstable_by_key(|(table, _)| table.id);
-        let mut turn = self.journal.writer()?;
-        let sequence = turn.sequence() + 1;
-        turn.commit(durability, sequence, |connection| {
-            (tables.iter()).try_for_each(|(table, rows)| table.write(connection, rows))
-        })?;
-        Ok(sequence)
     }
 
     /// Transactions need not know of it, since none conflicts with it.
@@ -153,18 +122,11 @@ impl Drop for State {
     }
 }
 
-impl Tables {
-    fn add(&mut self, table: Arc<TableInfo>) {
-        self.names.insert(table.name.clone(), Arc::clone(&table));
-        self.ids.insert(table.id, table);
-    }
-}
-
 impl Engine for Sqlite {
     type Keyspace = SqliteTable;
     type Snapshot = SqliteSnapshot;
-    type Transaction = Buffered<SqliteSnapshot>;
-    type Batch = SqliteBatch;
+    type Transaction = Buffered<Self>;
+    type Batch = Batch<Self>;
 
     fn open_keyspace(&self, name: &str, options: &KeyspaceOptions) -> Result<SqliteTable> {
         if let Some(table) = self.0.find(name) {
@@ -181,7 +143,7 @@ impl Engine for Sqlite {
             table.create(connection)
         })?;
         let mut tables = (self.0.tables.write()).unwrap_or_else(PoisonError::into_inner);
-        tables.add(Arc::clone(&table));
+        tables.insert(table.name.clone(), Arc::clone(&table));
         Ok(self.handle(table))
     }
 
@@ -191,7 +153,7 @@ impl Engine for Sqlite {
 
     fn keyspace_names(&self) -> Result<Vec<String>> {
         let tables = (self.0.tables.read()).unwrap_or_else(PoisonError::into_inner);
-        Ok(tables.names.keys().cloned().collect())
+        Ok(tables.keys().cloned().collect())
     }
 
     fn snapshot(&self) -> Result<SqliteSnapshot> {
@@ -211,20 +173,14 @@ impl Engine for Sqlite {
         }
     }
 
-    fn batch(&self) -> Result<SqliteBatch> {
-        Ok(SqliteBatch::new(Arc::clone(&self.0)))
+    fn batch(&self) -> Result<Self::Batch> {
+        Ok(Batch::new(self.clone()))
     }
 
     fn transaction(&self) -> Result<Self::Transaction> {
         // Taken before the commit log is locked, since opening a connection takes a while.
         let connection = self.0.pool.take()?;
-        let open = || {
-            let snapshot = SqliteSnapshot::begin(&self.0, connection)?;
-            let sequence = snapshot.sequence();
-            Ok((snapshot, sequence))
-        };
-        let (snapshot, ticket) = self.0.commits.begin(open)?;
-        Ok(Buffered::new(snapshot, ticket))
+        Buffered::begin(self, || SqliteSnapshot::begin(&self.0, connection))
     }
 
     fn sync(&self, durability: Durability) -> Result<()> {
@@ -258,5 +214,34 @@ impl Engine for Sqlite {
 
     fn trim_journal(&self) -> Result<()> {
         self.0.journal.copy().map(drop)
+    }
+}
+
+impl Applier for Sqlite {
+    fn log(&self) -> &Arc<CommitLog<SqliteTable>> {
+        &self.0.commits
+    }
+
+    /// Neighbours in a table are written together. The last write to a key stays the last.
+    fn arrange(writes: &mut Writes<SqliteTable>) {
+        writes.rows.sort_by(|one, other| {
+            let order = one.table.cmp(&other.table);
+            order.then_with(|| one.key.cmp(&other.key))
+        });
+    }
+
+    fn apply(&self, commits: &mut [Writes<SqliteTable>], durability: Durability) -> Result<u64> {
+        let mut turn = self.0.journal.writer()?;
+        let sequence = turn.sequence() + commits.len() as u64;
+        turn.commit(durability, sequence, |connection| {
+            for writes in commits {
+                for rows in (writes.rows).chunk_by(|one, next| one.table == next.table) {
+                    let table = &writes.tables[rows[0].table];
+                    table.info.write(connection, rows)?;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(sequence)
     }
 }
