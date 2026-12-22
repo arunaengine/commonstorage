@@ -19,6 +19,8 @@ use crate::sqlite::writer::{WriteConnection, WriterTurn};
 const FRAME_BYTES: u64 = 4096 + 24;
 const LOG_BYTES: u64 = 64 << 20;
 const LEAST_BYTES: u64 = 1 << 20;
+/// Tries to copy the log. The commit in the way of one needs some microseconds.
+const COPY_TRIES: usize = 1_000;
 /// Free pages that one step gives back. It holds up commits for some 16 milliseconds.
 pub(crate) const VACUUM_PAGES: i64 = 1000;
 
@@ -136,7 +138,17 @@ impl Journal {
     /// Copies rows from the log into the database file as far as no snapshot needs the old
     /// ones, and returns the frames of the log. Commits and reads go on meanwhile.
     pub(crate) fn copy(&self) -> Result<u32> {
-        let (frames, copied) = self.checkpoint(CheckpointMode::PASSIVE)?;
+        let mut tries = 1;
+        let (frames, copied) = loop {
+            match self.checkpoint(CheckpointMode::PASSIVE) {
+                // It has met the head of the log while a commit was writing it.
+                Err(error) if error.kind() == ErrorKind::Locked && tries < COPY_TRIES => {
+                    tries += 1;
+                    std::thread::yield_now();
+                }
+                result => break result?,
+            }
+        };
         if copied == frames {
             self.held.store(0, Ordering::Release);
         }
