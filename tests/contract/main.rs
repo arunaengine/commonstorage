@@ -59,6 +59,7 @@ contract! {
         keyspaces::later_keyspace_empty,
         keyspaces::clear_removes_rows,
         keyspaces::clear_spares_readers,
+        keyspaces::clear_hides_rows,
         keyspaces::upkeep_changes_nothing,
         keyspaces::foreign_handles_fail,
         snapshots::snapshot_never_changes,

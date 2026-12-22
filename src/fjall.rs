@@ -141,9 +141,11 @@ impl Engine for Fjall {
 
     fn raise_sequence(&self, least: u64) -> Result<()> {
         let supervisor = &self.inner().supervisor;
-        supervisor.seqno.fetch_max(least);
-        supervisor.snapshot_tracker.set(least);
-        Ok(())
+        self.commit_alone(|| {
+            supervisor.seqno.fetch_max(least);
+            supervisor.snapshot_tracker.set(least);
+            Ok(())
+        })
     }
 
     fn batch(&self) -> Result<FjallBatch> {
@@ -244,9 +246,13 @@ impl Table for FjallTable {
     /// Fjall drops the tables on disk at once, so earlier commits are synced before. It keeps
     /// every journal after a clear until the keyspace flushes again, also over restarts.
     fn clear(&self) -> Result<()> {
-        self.database.sync(Durability::SyncAll)?;
-        self.rows.clear().map_err(named_error)?;
-        self.rows.remove(CHECKPOINT).map_err(named_error)?;
+        // In turn with the commits, since one that runs meanwhile shows the state before it to
+        // new snapshots.
+        self.database.commit_alone(|| {
+            self.database.sync(Durability::SyncAll)?;
+            self.rows.clear().map_err(named_error)?;
+            self.rows.remove(CHECKPOINT).map_err(named_error)
+        })?;
         // The rows are gone already. A journal file that cannot be removed yet is no failure.
         match self.rows.rotate_memtable() {
             Err(fjall::Error::Poisoned) => Err(named_error(fjall::Error::Poisoned)),
