@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Snapshots stay as they were opened, and commits show up as a whole.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use commonstorage::{Database, Keyspace, OpenOptions, Readable, Rows, Snapshot, WriteTransaction};
+use commonstorage::{
+    Database, Durability, Keyspace, OpenOptions, Readable, Rows, Snapshot, WriteTransaction,
+};
 
 use crate::support::{Place, collect, rows, text};
 
@@ -88,6 +91,50 @@ pub fn sequence_rises(place: &Place) {
         assert_ne!(before.sequence(), after);
         last = after;
     }
+}
+
+/// Snapshots with one sequence show one state, and the sequence never goes back.
+pub fn sequence_names_state(place: &Place) {
+    let database = place.open();
+    let table = rows(&database, "rows");
+    let done = AtomicBool::new(false);
+    let found = std::thread::scope(|scope| {
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                scope.spawn(|| {
+                    let (mut states, mut last) = (BTreeMap::new(), 0);
+                    while !done.load(Ordering::Acquire) {
+                        let snapshot = database.snapshot();
+                        let sequence = snapshot.sequence();
+                        let later = database.sequence().unwrap();
+                        assert!(last <= sequence && sequence <= later);
+                        last = later;
+                        let value = text(snapshot.get(&table, "number").unwrap());
+                        let number = value.map_or(0, |value| value.parse::<u32>().unwrap());
+                        assert_eq!(*states.entry(sequence).or_insert(number), number);
+                    }
+                    states
+                })
+            })
+            .collect();
+        for number in 1..=1_500_u32 {
+            let durability = match number % 10 {
+                0 => Durability::SyncData,
+                _ => Durability::Buffer,
+            };
+            let mut batch = database.batch().durability(durability);
+            batch.insert(&table, "number", number.to_string());
+            batch.commit().unwrap();
+        }
+        done.store(true, Ordering::Release);
+        let states = readers.into_iter().map(|reader| reader.join().unwrap());
+        states.collect::<Vec<_>>()
+    });
+    let mut all = BTreeMap::new();
+    for (sequence, number) in found.into_iter().flatten() {
+        assert_eq!(*all.entry(sequence).or_insert(number), number);
+    }
+    assert!(all.values().is_sorted());
 }
 
 /// Readers beside a writer always find both rows of a commit with the same value.

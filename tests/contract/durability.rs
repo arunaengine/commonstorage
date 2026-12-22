@@ -48,6 +48,7 @@ pub fn buffer_survives_crash(place: &Place) {
     let survived = collect(rows(&survivor, "rows").iter());
     assert_eq!(survived, collect(table.iter()));
     assert_eq!(survived.len(), 2);
+    assert!(survivor.sequence().unwrap() >= database.sequence().unwrap());
 }
 
 pub fn sequence_survives_reopen(place: &Place) {

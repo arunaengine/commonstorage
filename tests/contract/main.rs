@@ -69,6 +69,7 @@ contract! {
         snapshots::range_outlives_snapshot,
         snapshots::batch_is_atomic,
         snapshots::sequence_rises,
+        snapshots::sequence_names_state,
         snapshots::threads_see_whole,
         snapshots::ranges_interleave,
         snapshots::flush_keeps_snapshots,

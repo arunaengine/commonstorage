@@ -26,7 +26,7 @@ impl SqliteSnapshot {
     pub(crate) fn begin(state: &Arc<State>, connection: Connection) -> Result<Self> {
         run(&connection, "BEGIN")?;
         // The first read fixes the state, so the number belongs to exactly this one.
-        let sequence = read_sequence(&connection)?;
+        let sequence = (state.journal.numbers).of_state(|| read_sequence(&connection))?;
         Ok(Self(Arc::new(Pin {
             state: Arc::clone(state),
             connection: Mutex::new(Some(connection)),
@@ -126,7 +126,7 @@ impl Pool {
     }
 }
 
-/// The number of the last commit that `connection` sees.
+/// The number that the file holds in the state that `connection` sees.
 pub(crate) fn read_sequence(connection: &Connection) -> Result<u64> {
     let sequence: i64 = connection
         .prepare_cached("SELECT sequence FROM database WHERE id=0")

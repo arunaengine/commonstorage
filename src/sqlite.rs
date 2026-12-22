@@ -5,6 +5,7 @@
 mod errors;
 mod files;
 mod journal;
+mod numbers;
 mod pool;
 mod table;
 #[cfg(test)]
@@ -23,6 +24,7 @@ use crate::engine::Engine;
 use crate::error::{Error, ErrorKind, Result};
 use crate::sqlite::files::{Files, Role};
 use crate::sqlite::journal::Journal;
+use crate::sqlite::numbers::next_number;
 use crate::sqlite::pool::{Pool, SqliteSnapshot, read_sequence, run};
 use crate::sqlite::table::{SqliteTable, TableInfo};
 
@@ -160,9 +162,12 @@ impl Engine for Sqlite {
         self.0.snapshot()
     }
 
-    /// Asks the file, since a commit is visible there a moment before the writer knows it.
     fn sequence(&self) -> Result<u64> {
-        self.0.pool.read(read_sequence)
+        let numbers = &self.0.journal.numbers;
+        match numbers.last() {
+            Some(last) => Ok(last),
+            None => (self.0.pool).read(|connection| numbers.of_state(|| read_sequence(connection))),
+        }
     }
 
     fn raise_sequence(&self, least: u64) -> Result<()> {
@@ -236,7 +241,7 @@ impl Applier for Sqlite {
 
     fn apply(&self, commits: &mut [Writes<SqliteTable>], durability: Durability) -> Result<u64> {
         let mut turn = self.0.journal.writer()?;
-        let sequence = turn.sequence() + commits.len() as u64;
+        let sequence = next_number(turn.sequence(), commits.len() as u64, durability);
         turn.commit(durability, sequence, |connection| {
             for writes in commits {
                 for rows in (writes.rows).chunk_by(|one, next| one.table == next.table) {

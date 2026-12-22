@@ -10,6 +10,7 @@ use crate::config::Durability;
 use crate::error::{Error, ErrorKind, Result};
 use crate::sqlite::errors::named_error;
 use crate::sqlite::journal::{Journal, VACUUM_PAGES};
+use crate::sqlite::numbers::stored_number;
 use crate::sqlite::pool::{read_sequence, run};
 
 /// The only connection that changes rows.
@@ -17,15 +18,19 @@ pub(crate) struct WriteConnection {
     connection: Connection,
     /// Whether a commit waits for the disk now.
     durable: bool,
-    /// The number of the last commit. Only this connection raises the stored one.
+    /// The number of the last commit.
     sequence: u64,
+    /// The number or bound that the file holds.
+    stored: u64,
 }
 
 impl WriteConnection {
     /// Takes over a connection that does not wait for the disk.
     pub(crate) fn new(connection: Connection) -> Result<Self> {
+        let stored = read_sequence(&connection)?;
         Ok(Self {
-            sequence: read_sequence(&connection)?,
+            sequence: stored,
+            stored,
             connection,
             durable: false,
         })
@@ -33,6 +38,28 @@ impl WriteConnection {
 
     pub(crate) fn connection(&self) -> &Connection {
         &self.connection
+    }
+
+    pub(crate) fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
+    /// Replaces a bound in the file by the last number.
+    pub(crate) fn store_sequence(&mut self) -> Result<()> {
+        match self.stored == self.sequence {
+            true => Ok(()),
+            false => self.store(self.sequence),
+        }
+    }
+
+    fn store(&self, number: u64) -> Result<()> {
+        let number = i64::try_from(number);
+        let number = number.map_err(|error| Error::new(ErrorKind::Invalid, error))?;
+        let sql = "UPDATE database SET sequence=?1 WHERE id=0";
+        (self.connection.prepare_cached(sql))
+            .and_then(|mut statement| statement.execute((number,)))
+            .map(drop)
+            .map_err(named_error)
     }
 }
 
@@ -59,12 +86,14 @@ impl<'a> WriterTurn<'a> {
         sequence: u64,
         work: impl FnOnce(&Connection) -> Result<()>,
     ) -> Result<()> {
-        let ready = self.prepare(durability, sequence, work);
+        let stored = stored_number(self.writer.stored, sequence, durability);
+        let ready = self.prepare(durability, stored, work);
         if let Err(error) = ready {
             self.roll_back();
             return Err(self.journal.pass(error));
         }
-        if let Err(error) = run(&self.writer.connection, "COMMIT") {
+        let commit = || run(&self.writer.connection, "COMMIT");
+        if let Err(error) = self.journal.numbers.show(sequence, durability, commit) {
             self.roll_back();
             return Err(match error.kind() {
                 // The frame that ends the commit is missing in the log, so no recovery finds it.
@@ -73,6 +102,7 @@ impl<'a> WriterTurn<'a> {
             });
         }
         self.writer.sequence = sequence;
+        self.writer.stored = stored;
         self.note_length();
         if self.journal.check().is_err() {
             // The log may have a hole before this commit, which ends it for a recovery.
@@ -87,19 +117,16 @@ impl<'a> WriterTurn<'a> {
     fn prepare(
         &mut self,
         durability: Durability,
-        sequence: u64,
+        stored: u64,
         work: impl FnOnce(&Connection) -> Result<()>,
     ) -> Result<()> {
-        let stored = i64::try_from(sequence);
-        let stored = stored.map_err(|error| Error::new(ErrorKind::Invalid, error))?;
         self.set_durable(durability > Durability::Buffer)?;
         let connection = &self.writer.connection;
         run(connection, "BEGIN IMMEDIATE")?;
         work(connection)?;
-        connection
-            .prepare_cached("UPDATE database SET sequence=?1 WHERE id=0")
-            .and_then(|mut statement| statement.execute((stored,)))
-            .map_err(named_error)?;
+        if stored != self.writer.stored {
+            self.writer.store(stored)?;
+        }
         self.journal.check()
     }
 

@@ -13,6 +13,7 @@ use rusqlite::{Connection, DEFAULT_NAME, ErrorCode};
 use crate::config::Durability;
 use crate::error::{Error, ErrorKind, Result};
 use crate::sqlite::errors::{is_lost_sync, named_error};
+use crate::sqlite::numbers::Numbers;
 use crate::sqlite::writer::{WriteConnection, WriterTurn};
 
 /// Bytes of one page in the log with its header.
@@ -32,6 +33,7 @@ pub(crate) struct Journal {
     syncing: Mutex<()>,
     copier: Mutex<Connection>,
     writer: Mutex<WriteConnection>,
+    pub(crate) numbers: Numbers,
     /// Set by a write or sync with an unknown outcome. Nothing is written after it.
     broken: AtomicBool,
     /// Frames at which the log is to start again from its beginning.
@@ -72,11 +74,13 @@ impl Journal {
             due: limit / 2,
             ..Work::default()
         };
+        let writer = WriteConnection::new(writer)?;
         Ok(Self {
+            numbers: Numbers::new(writer.sequence()),
             file,
             syncing: Mutex::default(),
             copier: Mutex::new(copier),
-            writer: Mutex::new(WriteConnection::new(writer)?),
+            writer: Mutex::new(writer),
             broken: AtomicBool::new(false),
             limit,
             held: AtomicU64::new(0),
@@ -291,14 +295,17 @@ impl Journal {
 
 impl Drop for Journal {
     fn drop(&mut self) {
+        let writer = self
+            .writer
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
         if *self.broken.get_mut() {
             // The last connection would sync a log with a hole and then copy it.
             let keep = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
-            let writer = self
-                .writer
-                .get_mut()
-                .unwrap_or_else(PoisonError::into_inner);
             let _ = writer.connection().set_db_config(keep, true);
+        } else {
+            // Without it the numbers go on from the stored bound.
+            let _ = writer.store_sequence();
         }
     }
 }
