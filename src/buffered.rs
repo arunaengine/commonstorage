@@ -390,12 +390,14 @@ impl<T: Table> CommitLog<T> {
             let room = joined
                 .iter()
                 .try_for_each(|writes| engine.wait_room(writes));
+            let has_room = room.is_ok();
             let outcome = owner.note_refusal(room).and_then(|()| {
                 let writes = &mut *joined;
                 self.apply_joined(engine, owner, writes, durability)
             });
             // One of them may be too large for the disk, and the others are not.
-            let again = joined.len() > 1
+            let again = has_room
+                && joined.len() > 1
                 && matches!(&outcome, Err(error)
                     if error.is_unapplied() && error.kind() != ErrorKind::Refused);
             for (writes, answer) in joined.iter_mut().zip(&mut waiting) {
