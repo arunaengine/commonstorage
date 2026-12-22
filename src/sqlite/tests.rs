@@ -322,6 +322,8 @@ fn parked_state_serves() {
         put(&adapter, &table, number, vec![1; 8_000]).unwrap();
     }
     assert!(!parked());
+    // The thread of the log is done, so only the call below can end the state.
+    adapter.0.journal.wait_idle();
     drop(adapter.snapshot().unwrap());
     adapter.trim_journal().unwrap();
     assert!(!parked());

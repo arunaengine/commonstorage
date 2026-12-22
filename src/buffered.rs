@@ -493,3 +493,51 @@ fn overlaps(reads: &[(KeyspaceId, ReadKeys)], written: &WrittenKeys) -> bool {
             }
         })
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::{Applier, Batch, Buffered};
+    use crate::engine::{Engine, Reader, Writer};
+    use crate::memory::Memory;
+    use crate::{Durability, KeyspaceOptions};
+
+    /// A commit between the snapshot of a transaction and its entry in the log is noted for it.
+    #[test]
+    fn early_commit_noted() {
+        let memory = Memory::default();
+        let rows = memory.open_keyspace("rows", &KeyspaceOptions::default());
+        let (rows, log) = (rows.unwrap(), memory.log());
+        let commit = || {
+            let mut batch = Batch::new(memory.clone());
+            batch.write(&rows, "key".into(), Some("row".into()));
+            let writes = &mut [batch.writes];
+            let sequence = memory.apply(writes, Durability::Buffer).unwrap();
+            log.note(sequence, writes);
+        };
+        std::thread::scope(|scope| {
+            let open = || {
+                let snapshot = memory.snapshot()?;
+                let commit = scope.spawn(commit);
+                // It is applied soon and then waits to be noted.
+                let deadline = Instant::now() + Duration::from_millis(200);
+                while !commit.is_finished() && Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+                assert!(memory.sequence()? > snapshot.sequence());
+                Ok(snapshot)
+            };
+            let transaction = Buffered::begin(&memory, open).unwrap();
+            assert_eq!(transaction.get(&rows, b"key").unwrap(), None);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while log.lock().commits.is_empty() {
+                assert!(Instant::now() < deadline, "the commit was not noted");
+                std::thread::yield_now();
+            }
+            let reads = transaction.reads.into_inner().unwrap();
+            let checked = log.check(Some((transaction.ticket, reads)));
+            assert!(checked.unwrap_err().is_conflict());
+        });
+    }
+}

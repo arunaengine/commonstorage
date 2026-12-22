@@ -211,6 +211,12 @@ mod tests {
         };
         assert_eq!(quick(COVERED + 1).in_file(2 * COVERED), 2 * COVERED);
         assert_eq!(quick(COVERED).in_file(COVERED), COVERED);
+        let stored = numbering.next(&numbers, COVERED - 1, 1, SyncAll);
+        assert_eq!(
+            stored.in_file(0),
+            COVERED + 1,
+            "no number passes as a bound"
+        );
     }
 
     /// A reader that meets a quick commit starts again, and the next commits store their number.
