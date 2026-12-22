@@ -209,13 +209,15 @@ impl<C> GroupState<C> {
 
     /// Ends a lead and names the caller to wake.
     fn pass_on(&mut self) -> Option<Thread> {
-        // Whoever waits for the disk or to be alone gets the lead at once. Others could take it
-        // again and again before that thread wakes.
-        let next = self.alone.front().copied();
-        let next = next.or_else(|| self.queues[1].front().map(|member| member.ticket));
-        self.leading = next.is_some();
-        let woken = next.or_else(|| self.queues[0].front().map(|member| member.ticket))?;
-        let place = self.places.get_mut(&woken)?;
+        let first = |queue: &VecDeque<Member<C>>| queue.front().map(|member| member.ticket);
+        let [quick, durable] = &self.queues;
+        let (quick, slow) = (first(quick), [first(durable), self.alone.front().copied()]);
+        let slow = slow.into_iter().flatten().min();
+        // Quick commits take a free lead before a sleeping thread wakes, and those that wait join
+        // them. Others would never get it that way, so then the lead goes to the oldest caller.
+        self.leading = slow.is_some();
+        let next = quick.into_iter().chain(slow).min()?;
+        let place = self.places.get_mut(&next)?;
         if self.leading {
             place.turn = Turn::Leads;
         }
