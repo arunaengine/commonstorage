@@ -1,0 +1,379 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! One keyspace as a table: its statements, its rows and their checksums.
+
+use std::borrow::Cow;
+use std::ops::Bound;
+use std::sync::Arc;
+
+use byteview::ByteView;
+use rusqlite::{Connection, Row};
+use xxhash_rust::xxh3::Xxh3Default;
+
+use crate::buffered::{Buffered, KeyspaceId, TableSource, TableWrites};
+use crate::engine::{KeyBounds, Reader, Table};
+use crate::error::{Error, ErrorKind, Result};
+use crate::paged::{Page, PagedRows, PagedValue, Pair};
+use crate::read::Rows;
+use crate::sqlite::State;
+use crate::sqlite::errors::named_error;
+use crate::sqlite::pool::SqliteSnapshot;
+
+/// Bytes of a value that a page reads at once. A longer one waits until a caller asks for it.
+const EARLY_BYTES: usize = 4096;
+/// Bytes of keys and values after which a page ends, however few rows it has.
+const PAGE_BYTES: usize = 1 << 20;
+/// Characters of a keyspace name that its table name keeps.
+const NAME_CHARS: usize = 60;
+
+/// A stored keyspace with its statements. Their text finds the prepared ones again.
+pub(crate) struct TableInfo {
+    /// Also the sequence of the commit that created it, so older snapshots know it is empty.
+    pub(crate) id: KeyspaceId,
+    pub(crate) name: String,
+    table_name: String,
+    small_rows: bool,
+    get: String,
+    contains: String,
+    size: String,
+    put: String,
+    remove: String,
+    clear: String,
+    /// From a key to the end, then from a key to another, each forwards and backwards.
+    pages: [String; 4],
+}
+
+impl TableInfo {
+    pub(crate) fn new(id: KeyspaceId, name: &str, small_rows: bool) -> Self {
+        let kept = |letter: char| match letter {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '.' | '-' => letter,
+            _ => '_',
+        };
+        // The number keeps names apart that differ only in case or in other characters.
+        let readable: String = name.chars().take(NAME_CHARS).map(kept).collect();
+        Self::stored(id, name, format!("k{id}_{readable}"), small_rows)
+    }
+
+    fn stored(id: KeyspaceId, name: &str, table_name: String, small_rows: bool) -> Self {
+        let table = format!("\"{}\"", table_name.replace('"', "\"\""));
+        let page = |limit: &str, range: &str, order: &str| {
+            format!(
+                "SELECT key, length(value), checksum, \
+                 CASE WHEN length(value)<={limit} THEN value END \
+                 FROM {table} WHERE {range} ORDER BY key {order}"
+            )
+        };
+        let (open, closed) = ("key>=?1", "key>=?1 AND key<?2");
+        // Without a second tree a row can be replaced where it is.
+        let put = match small_rows {
+            true => format!("INSERT OR REPLACE INTO {table}(key,value,checksum) VALUES(?1,?2,?3)"),
+            false => format!(
+                "INSERT INTO {table}(key,value,checksum) VALUES(?1,?2,?3) \
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value, checksum=excluded.checksum"
+            ),
+        };
+        Self {
+            id,
+            name: name.to_owned(),
+            small_rows,
+            get: format!("SELECT value, checksum FROM {table} WHERE key=?1"),
+            contains: format!("SELECT 1 FROM {table} WHERE key=?1"),
+            size: format!("SELECT length(value) FROM {table} WHERE key=?1"),
+            put,
+            remove: format!("DELETE FROM {table} WHERE key=?1"),
+            clear: format!("DELETE FROM {table}"),
+            pages: [
+                page("?2", open, "ASC"),
+                page("?2", open, "DESC"),
+                page("?3", closed, "ASC"),
+                page("?3", closed, "DESC"),
+            ],
+            table_name,
+        }
+    }
+
+    /// Reads all keyspaces of a database.
+    pub(crate) fn load(connection: &Connection) -> Result<Vec<Self>> {
+        let sql = "SELECT id, name, table_name, small_rows FROM keyspaces";
+        let read = |row: &Row<'_>| {
+            let name: String = row.get(1)?;
+            let id = row.get::<_, i64>(0)?.cast_unsigned();
+            Ok(Self::stored(id, &name, row.get(2)?, row.get(3)?))
+        };
+        connection
+            .prepare(sql)
+            .and_then(|mut statement| statement.query_map([], read)?.collect())
+            .map_err(named_error)
+    }
+
+    /// Creates the table. Only one of small rows keeps them in the tree of the keys, where a
+    /// search would read every large row on its way as a whole.
+    pub(crate) fn create(&self, connection: &Connection) -> Result<()> {
+        let layout = match self.small_rows {
+            true => "WITHOUT ROWID",
+            false => "",
+        };
+        let create = format!(
+            "CREATE TABLE \"{}\"(key BLOB PRIMARY KEY NOT NULL, value BLOB NOT NULL, \
+             checksum INTEGER NOT NULL) {layout}",
+            self.table_name
+        );
+        let note = "INSERT INTO keyspaces(id,name,table_name,small_rows) VALUES(?1,?2,?3,?4)";
+        let row = (
+            self.id.cast_signed(),
+            &self.name,
+            &self.table_name,
+            self.small_rows,
+        );
+        connection
+            .execute_batch(&create)
+            .and_then(|()| connection.execute(note, row))
+            .map(drop)
+            .map_err(named_error)
+    }
+
+    pub(crate) fn get(&self, connection: &Connection, key: &[u8]) -> Result<Option<ByteView>> {
+        let mut statement = connection.prepare_cached(&self.get).map_err(named_error)?;
+        let mut rows = statement.query((key,)).map_err(named_error)?;
+        let Some(row) = rows.next().map_err(named_error)? else {
+            return Ok(None);
+        };
+        let value = blob(row, 0).map_err(named_error)?;
+        self.check(key, value, row.get(1).map_err(named_error)?)?;
+        Ok(Some(value.into()))
+    }
+
+    pub(crate) fn contains(&self, connection: &Connection, key: &[u8]) -> Result<bool> {
+        connection
+            .prepare_cached(&self.contains)
+            .and_then(|mut statement| statement.exists((key,)))
+            .map_err(named_error)
+    }
+
+    pub(crate) fn size(&self, connection: &Connection, key: &[u8]) -> Result<Option<u32>> {
+        let mut statement = connection.prepare_cached(&self.size).map_err(named_error)?;
+        let mut rows = statement.query((key,)).map_err(named_error)?;
+        let row = rows.next().map_err(named_error)?;
+        row.map(|row| row.get(0)).transpose().map_err(named_error)
+    }
+
+    pub(crate) fn page(
+        &self,
+        connection: &Connection,
+        bounds: KeyBounds<'_>,
+        reverse: bool,
+        limit: usize,
+    ) -> Result<Page> {
+        let start = match bounds.0 {
+            Bound::Included(key) => Cow::Borrowed(key),
+            Bound::Excluded(key) => next_key(key),
+            Bound::Unbounded => Cow::Borrowed(&[][..]),
+        };
+        let end = match bounds.1 {
+            Bound::Included(key) => Some(next_key(key)),
+            Bound::Excluded(key) => Some(Cow::Borrowed(key)),
+            Bound::Unbounded => None,
+        };
+        let sql = &self.pages[usize::from(end.is_some()) * 2 + usize::from(reverse)];
+        let mut statement = connection.prepare_cached(sql).map_err(named_error)?;
+        let early = EARLY_BYTES as i64;
+        let mut found = match &end {
+            Some(end) => statement.query((&*start, &**end, early)),
+            None => statement.query((&*start, early)),
+        }
+        .map_err(named_error)?;
+        let (mut rows, mut bytes) = (Vec::new(), 0);
+        while rows.len() < limit && bytes < PAGE_BYTES {
+            let Some(row) = found.next().map_err(named_error)? else {
+                return Ok(Page { rows, next: None });
+            };
+            let (key, value) = self.read_pair(row)?;
+            bytes += key.len();
+            if let PagedValue::Read(value) = &value {
+                bytes += value.len();
+            }
+            rows.push((key, value));
+        }
+        let next = rows.last().map(|(key, _)| key.clone());
+        Ok(Page { rows, next })
+    }
+
+    fn read_pair(&self, row: &Row<'_>) -> Result<Pair> {
+        let key = blob(row, 0).map_err(named_error)?;
+        let size: u32 = row.get(1).map_err(named_error)?;
+        if size as usize > EARLY_BYTES {
+            return Ok((key.into(), PagedValue::Late(size)));
+        }
+        let value = blob(row, 3).map_err(named_error)?;
+        self.check(key, value, row.get(2).map_err(named_error)?)?;
+        Ok((key.into(), PagedValue::Read(value.into())))
+    }
+
+    /// Applies the writes of one commit to this table, in the order of their keys.
+    pub(crate) fn write(&self, connection: &Connection, rows: &TableWrites) -> Result<()> {
+        let mut put = connection.prepare_cached(&self.put).map_err(named_error)?;
+        let mut remove = connection
+            .prepare_cached(&self.remove)
+            .map_err(named_error)?;
+        for (key, value) in rows {
+            match value {
+                Some(value) => put.execute((&**key, &**value, checksum(key, value))),
+                None => remove.execute((&**key,)),
+            }
+            .map_err(named_error)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear_sql(&self) -> &str {
+        &self.clear
+    }
+
+    fn check(&self, key: &[u8], value: &[u8], stored: i64) -> Result<()> {
+        if checksum(key, value) == stored {
+            return Ok(());
+        }
+        let message = format!("a row of {} has another checksum", self.name);
+        Err(Error::new(ErrorKind::Damaged, message))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reads(&self) -> impl Iterator<Item = &String> {
+        [&self.get, &self.contains, &self.size]
+            .into_iter()
+            .chain(&self.pages)
+    }
+}
+
+/// Stored with every row, since SQLite checks its log but not its database file.
+pub(crate) fn checksum(key: &[u8], value: &[u8]) -> i64 {
+    let mut hash = Xxh3Default::new();
+    // Keys have up to 65,535 bytes. The length keeps the end of a key from passing as value.
+    hash.update(&(key.len() as u32).to_le_bytes());
+    hash.update(key);
+    hash.update(value);
+    i64::from(hash.digest() as i32)
+}
+
+/// The smallest key above `key`.
+fn next_key(key: &[u8]) -> Cow<'_, [u8]> {
+    Cow::Owned([key, &[0]].concat())
+}
+
+fn blob<'a>(row: &'a Row<'_>, column: usize) -> rusqlite::Result<&'a [u8]> {
+    Ok(row.get_ref(column)?.as_blob()?)
+}
+
+/// A keyspace of an open database.
+#[derive(Clone)]
+pub(crate) struct SqliteTable {
+    pub(crate) state: Arc<State>,
+    pub(crate) info: Arc<TableInfo>,
+}
+
+impl Table for SqliteTable {
+    fn name(&self) -> &str {
+        &self.info.name
+    }
+
+    fn get(&self, key: &[u8]) -> Result<Option<ByteView>> {
+        let read = |connection: &Connection| self.info.get(connection, key);
+        self.state.pool.read(read)
+    }
+
+    fn contains_key(&self, key: &[u8]) -> Result<bool> {
+        let read = |connection: &Connection| self.info.contains(connection, key);
+        self.state.pool.read(read)
+    }
+
+    fn size_of(&self, key: &[u8]) -> Result<Option<u32>> {
+        let read = |connection: &Connection| self.info.size(connection, key);
+        self.state.pool.read(read)
+    }
+
+    fn range(&self, bounds: KeyBounds<'_>) -> Rows {
+        match self.state.snapshot() {
+            Ok(snapshot) => snapshot.range(self, bounds),
+            Err(error) => Rows::failed(error),
+        }
+    }
+
+    fn clear(&self) -> Result<()> {
+        self.state.clear(&self.info)
+    }
+
+    /// Rows are never only in memory.
+    fn flush(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// One step for the whole file, since SQLite has none for a table.
+    fn compact(&self) -> Result<()> {
+        self.state.journal.vacuum()?;
+        self.release_journal()
+    }
+
+    fn release_journal(&self) -> Result<()> {
+        self.state.journal.copy().map(drop)
+    }
+
+    /// Unknown, since only reading all pages would tell it.
+    fn disk_bytes(&self) -> u64 {
+        0
+    }
+
+    fn table_count(&self) -> usize {
+        0
+    }
+}
+
+impl Reader<SqliteTable> for SqliteSnapshot {
+    fn sequence(&self) -> u64 {
+        SqliteSnapshot::sequence(self)
+    }
+
+    fn get(&self, keyspace: &SqliteTable, key: &[u8]) -> Result<Option<ByteView>> {
+        let table = &keyspace.info;
+        self.read_table(table, None, |connection| table.get(connection, key))
+    }
+
+    fn contains_key(&self, keyspace: &SqliteTable, key: &[u8]) -> Result<bool> {
+        let table = &keyspace.info;
+        self.read_table(table, false, |connection| table.contains(connection, key))
+    }
+
+    fn size_of(&self, keyspace: &SqliteTable, key: &[u8]) -> Result<Option<u32>> {
+        let table = &keyspace.info;
+        self.read_table(table, None, |connection| table.size(connection, key))
+    }
+
+    fn range(&self, keyspace: &SqliteTable, bounds: KeyBounds<'_>) -> Rows {
+        let source = TableSource {
+            snapshot: self.clone(),
+            keyspace: keyspace.info.id,
+        };
+        Rows::paged(PagedRows::new(source, bounds))
+    }
+}
+
+impl Reader<SqliteTable> for Buffered<SqliteSnapshot> {
+    fn sequence(&self) -> u64 {
+        Buffered::sequence(self)
+    }
+
+    fn get(&self, keyspace: &SqliteTable, key: &[u8]) -> Result<Option<ByteView>> {
+        self.read(keyspace.info.id, key)
+    }
+
+    fn contains_key(&self, keyspace: &SqliteTable, key: &[u8]) -> Result<bool> {
+        self.size(keyspace.info.id, key).map(|size| size.is_some())
+    }
+
+    fn size_of(&self, keyspace: &SqliteTable, key: &[u8]) -> Result<Option<u32>> {
+        self.size(keyspace.info.id, key)
+    }
+
+    fn range(&self, keyspace: &SqliteTable, bounds: KeyBounds<'_>) -> Rows {
+        let source = self.source(keyspace.info.id, bounds);
+        Rows::paged(PagedRows::new(source, bounds))
+    }
+}
