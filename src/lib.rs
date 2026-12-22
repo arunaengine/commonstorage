@@ -13,6 +13,7 @@ mod error;
 pub mod export;
 #[cfg(feature = "fjall")]
 mod fjall;
+mod group;
 mod keyspace;
 mod memory;
 #[cfg(feature = "tools")]
