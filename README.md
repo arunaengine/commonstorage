@@ -7,6 +7,7 @@ a `Keyspace`, a `Snapshot`, a `WriteBatch` or a `WriteTransaction` and never lea
 | --- | --- |
 | always | rows in memory, for tests |
 | `fjall` | Fjall, a log-structured tree |
+| `sqlite` | SQLite, one file with a table per keyspace; its build needs a C compiler |
 
 `tests/contract` runs the same tests against every adapter. A new adapter is one module behind one feature, one arm
 in `src/engine.rs` and one line in that test suite.

@@ -85,6 +85,8 @@ macro_rules! engine_enum {
             Memory(<crate::memory::Memory as crate::engine::Engine>::$part),
             #[cfg(feature = "fjall")]
             Fjall(<crate::fjall::Fjall as crate::engine::Engine>::$part),
+            #[cfg(feature = "sqlite")]
+            Sqlite(<crate::sqlite::Sqlite as crate::engine::Engine>::$part),
         }
     };
 }
@@ -96,6 +98,8 @@ macro_rules! each_engine {
             $kind::Memory($engine) => $body,
             #[cfg(feature = "fjall")]
             $kind::Fjall($engine) => $body,
+            #[cfg(feature = "sqlite")]
+            $kind::Sqlite($engine) => $body,
         }
     };
 }
@@ -107,6 +111,8 @@ macro_rules! with_keyspace {
             ($kind::Memory($engine), AnyKeyspace::Memory($table)) => $body,
             #[cfg(feature = "fjall")]
             ($kind::Fjall($engine), AnyKeyspace::Fjall($table)) => $body,
+            #[cfg(feature = "sqlite")]
+            ($kind::Sqlite($engine), AnyKeyspace::Sqlite($table)) => $body,
             #[allow(unreachable_patterns)]
             _ => $other,
         }
@@ -120,6 +126,8 @@ macro_rules! map_engine {
             $kind::Memory($engine) => $body.map($target::Memory),
             #[cfg(feature = "fjall")]
             $kind::Fjall($engine) => $body.map($target::Fjall),
+            #[cfg(feature = "sqlite")]
+            $kind::Sqlite($engine) => $body.map($target::Sqlite),
         }
     };
 }
@@ -131,6 +139,8 @@ pub(crate) enum AnyEngine {
     Memory(crate::memory::Memory),
     #[cfg(feature = "fjall")]
     Fjall(crate::fjall::Fjall),
+    #[cfg(feature = "sqlite")]
+    Sqlite(crate::sqlite::Sqlite),
 }
 
 engine_enum!(

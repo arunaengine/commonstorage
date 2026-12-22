@@ -400,6 +400,8 @@ fn durable_engine(kind: DatabaseKind, folder: &Path, options: &OpenOptions) -> R
     match kind {
         #[cfg(feature = "fjall")]
         DatabaseKind::Fjall => crate::fjall::Fjall::open(folder, options).map(AnyEngine::Fjall),
+        #[cfg(feature = "sqlite")]
+        DatabaseKind::Sqlite => crate::sqlite::Sqlite::open(folder, options).map(AnyEngine::Sqlite),
         #[allow(unreachable_patterns)]
         other => Err(Error::new(
             ErrorKind::Unsupported,

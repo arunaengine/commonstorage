@@ -109,6 +109,8 @@ fn commit_batch(writes: AnyBatch, durability: Durability) -> Result<()> {
         AnyBatch::Memory(batch) => batch.commit(durability),
         #[cfg(feature = "fjall")]
         AnyBatch::Fjall(batch) => batch.commit(durability),
+        #[cfg(feature = "sqlite")]
+        AnyBatch::Sqlite(batch) => batch.commit(durability),
     }
 }
 
@@ -200,6 +202,8 @@ impl WriteTransaction {
             AnyTransaction::Memory(transaction) => transaction.commit(durability),
             #[cfg(feature = "fjall")]
             AnyTransaction::Fjall(transaction) => transaction.commit(durability),
+            #[cfg(feature = "sqlite")]
+            AnyTransaction::Sqlite(transaction) => transaction.commit(durability),
         })
     }
 

@@ -13,6 +13,8 @@ mod keyspace;
 mod memory;
 mod paged;
 mod read;
+#[cfg(feature = "sqlite")]
+mod sqlite;
 mod sync;
 mod write;
 
