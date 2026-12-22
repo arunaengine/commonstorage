@@ -4,6 +4,7 @@
 
 use std::env::set_current_dir;
 
+use commonstorage::backup::{BackupReader, BackupRecord, BackupWriter};
 use commonstorage::migrate::copy_database;
 use commonstorage::{Database, DatabaseKind, KeyspaceOptions, OpenOptions};
 
@@ -32,6 +33,26 @@ fn relative_targets_stay() {
         assert_eq!(value(&second).as_deref(), Some(&b"other"[..]), "{kind}");
         assert_eq!(value(&first).as_deref(), Some(&b"copied"[..]), "{kind}");
     }
+
+    let files = place.path().join("files");
+    std::fs::create_dir(&files).unwrap();
+    for name in ["a", "b"] {
+        std::fs::write(files.join(name), name).unwrap();
+    }
+    let mut writer = BackupWriter::new(Vec::new(), 7).unwrap();
+    writer.begin_keyspace("files").unwrap();
+    writer.tree(&files, |_| false, |_| ()).unwrap();
+    writer.end_keyspace().unwrap();
+    let (backup, _) = writer.finish().unwrap();
+    let mut reader = BackupReader::new(backup.as_slice()).unwrap();
+    let begun = reader.next_record().unwrap();
+    assert_eq!(begun, Some(BackupRecord::Keyspace("files".into())));
+    std::fs::create_dir(second.join("tree")).unwrap();
+    set_current_dir(&first).unwrap();
+    let accept = |_: &str| set_current_dir(&second).is_ok();
+    reader.tree("tree".as_ref(), accept).unwrap();
+    let count = |folder: &std::path::Path| std::fs::read_dir(folder.join("tree")).unwrap().count();
+    assert_eq!((count(&first), count(&second)), (2, 0));
     // The folder could not be removed on Windows while it is the working folder.
     set_current_dir(std::env::temp_dir()).unwrap();
 }

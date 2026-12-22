@@ -617,6 +617,8 @@ impl<R: Read> BackupReader<R> {
         if self.open_entries.is_none() {
             return Err(BackupError::InvalidStructure("no keyspace is open"));
         }
+        // The process may change its folder while the files are written.
+        let root = &std::path::absolute(root)?;
         std::fs::create_dir_all(root)?;
         if std::fs::read_dir(root)?.next().is_some() {
             let message = format!("{} is not empty", root.display());
