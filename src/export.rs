@@ -10,6 +10,8 @@ use byteview::ByteView;
 use crate::database::Database;
 use crate::error::Result;
 use crate::migrate::{KeyspaceRows, RowSink, read_rows};
+#[cfg(feature = "sqlite")]
+use crate::staging::name_taken;
 use crate::staging::{Staging, UNFINISHED};
 
 /// Name of the lines while they are written.
@@ -30,6 +32,15 @@ pub fn export_sqlite(
 ) -> Result<Vec<KeyspaceRows>> {
     use crate::config::{DatabaseKind, SQLITE_FILE};
 
+    let file = file.as_ref();
+    // SQLite would take a log that lies beside the new file for its own.
+    for ending in ["-wal", "-journal"] {
+        let mut beside = file.as_os_str().to_owned();
+        beside.push(ending);
+        if Path::new(&beside).symlink_metadata().is_ok() {
+            return Err(name_taken(Path::new(&beside)));
+        }
+    }
     let staging = Staging::begin(file, UNFINISHED)?;
     let folder = staging.folder();
     let kind = DatabaseKind::Sqlite;
@@ -47,8 +58,9 @@ fn close_log(file: &Path) -> Result<()> {
 
     let failed = |error: rusqlite::Error| Error::new(ErrorKind::Io, error);
     let connection = rusqlite::Connection::open(file).map_err(failed)?;
+    // Runs to the end of the statement, since the change is written only after its one row.
     let mode: String = connection
-        .pragma_update_and_check(None, "journal_mode", "delete", |row| row.get(0))
+        .query_one("PRAGMA journal_mode=delete", [], |row| row.get(0))
         .map_err(failed)?;
     connection.close().map_err(|(_, error)| failed(error))?;
     match mode.as_str() {
@@ -69,7 +81,10 @@ pub fn export_lines(
 ) -> Result<Vec<KeyspaceRows>> {
     let staging = Staging::begin(file, UNFINISHED)?;
     let lines = File::create_new(staging.folder().join(LINES_FILE))?;
-    let written = write_lines(database, lines, keyspaces)?;
+    let written = write_lines(database, &lines, keyspaces)?;
+    // Through the handle that wrote, which alone may learn of a failed write.
+    lines.sync_all()?;
+    drop(lines);
     staging.publish_file(LINES_FILE)?;
     Ok(written)
 }

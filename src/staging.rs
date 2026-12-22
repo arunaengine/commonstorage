@@ -12,8 +12,8 @@ pub(crate) const UNFINISHED: &str = ".unfinished-";
 
 /// A new folder that gets its name only when it is complete.
 ///
-/// It is built beside its target under a name of its own, and only its owner may enter it. It
-/// is removed when it drops, so an error leaves nothing behind. After a crash or kill it stays,
+/// It is built beside its target under a name of its own. On Unix only its owner may enter it, on
+/// Windows it has the rights of the folder around it. It is removed when it drops, so an error leaves nothing behind. After a crash or kill it stays,
 /// and its prefix tells what it is. [`Self::publish`] gives it the name of the target.
 ///
 /// Close all files in it before it drops or is published, since Windows neither moves nor
@@ -27,17 +27,18 @@ impl Staging {
     /// Makes an empty folder beside `target`, whose name starts with `prefix`. The target must
     /// not exist, but the folder that holds it must.
     pub fn begin(target: impl AsRef<Path>, prefix: &str) -> Result<Self> {
-        let target = target.as_ref();
+        // The program may change its folder before the target gets its name.
+        let target = std::path::absolute(target)?;
         if target.symlink_metadata().is_ok() {
-            return Err(name_taken(target));
+            return Err(name_taken(&target));
         }
         let mut builder = tempfile::Builder::new();
         builder.prefix(prefix);
         #[cfg(unix)]
         builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
         Ok(Self {
-            folder: builder.tempdir_in(parent_folder(target))?,
-            target: target.to_path_buf(),
+            folder: builder.tempdir_in(parent_folder(&target))?,
+            target,
         })
     }
 
@@ -90,7 +91,7 @@ impl Staging {
     }
 }
 
-fn name_taken(target: &Path) -> Error {
+pub(crate) fn name_taken(target: &Path) -> Error {
     let message = format!("{} exists already", target.display());
     Error::new(ErrorKind::Invalid, message)
 }

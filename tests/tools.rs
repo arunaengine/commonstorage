@@ -486,6 +486,16 @@ fn export_replaces_nothing() {
         assert!(holds(b"value") && !holds(b"secret"));
         assert_eq!(entries(root.path()), 1);
     }
+    // SQLite would read a log beside the new file as a part of it.
+    #[cfg(feature = "sqlite")]
+    for log in ["node-wal", "node-journal"] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join(log), "kept").unwrap();
+        let refused = export_sqlite(&database, root.path().join("node"), None).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Invalid);
+        assert_eq!(std::fs::read(root.path().join(log)).unwrap(), b"kept");
+        assert_eq!(entries(root.path()), 1);
+    }
     let mut lines = Vec::new();
     write_lines(&database, &mut lines, Some(&["right"])).unwrap();
     let expected = r#"{"keyspace":"right"}
