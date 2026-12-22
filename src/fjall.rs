@@ -603,7 +603,8 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
-    use crate::engine::{AnyKeyspace, Engine};
+    use crate::buffered::Applier;
+    use crate::engine::{AnyKeyspace, Engine, Writer};
     use crate::fjall::{Fjall, FjallTable, PINNED_BYTES};
     use crate::{Database, DatabaseKind, Keyspace, KeyspaceOptions, OpenOptions, Readable};
 
@@ -699,6 +700,38 @@ mod tests {
         let after = database.snapshot();
         assert_eq!(after.get(&table, "key").unwrap(), Some("new".into()));
         assert!(after.sequence() > before);
+    }
+
+    /// Without transactions a reader of the latest rows may rely on their order, so commits that
+    /// write the same key are applied one after another.
+    #[test]
+    fn repeated_keys_part() {
+        for transactions in [false, true] {
+            let folder = tempfile::tempdir().unwrap();
+            let options = OpenOptions::new().transactions(transactions);
+            let fjall = Fjall::open(folder.path(), &options).unwrap();
+            let open = |name| (fjall.open_keyspace(name, &KeyspaceOptions::default())).unwrap();
+            let (left, right) = (open("left"), open("right"));
+            let writes = |table: &FjallTable, keys: &[&str]| {
+                let mut batch = fjall.batch().unwrap();
+                for key in keys {
+                    batch.write(table, (*key).into(), Some("row".into()));
+                }
+                batch.into_writes()
+            };
+            let commits = [
+                writes(&left, &["a", "b", "a"]),
+                writes(&right, &["a"]),
+                writes(&left, &["c"]),
+                writes(&left, &["d", "b"]),
+                writes(&left, &["e"]),
+            ];
+            let expected = if transactions { [5, 2] } else { [3, 2] };
+            assert_eq!(
+                [fjall.joint(&commits), fjall.joint(&commits[3..])],
+                expected
+            );
+        }
     }
 
     /// Removed rows leave the disk with a compaction, whatever the pin has kept until then.

@@ -117,12 +117,11 @@ impl<E: Applier> Batch<E> {
         Self { engine, writes }
     }
 
-    /// Applies the writes at once, for tests of an adapter alone.
-    #[cfg(all(test, feature = "sqlite"))]
-    pub(crate) fn apply(mut self) -> Result<u64> {
+    /// The writes as an adapter gets them, for tests of one alone.
+    #[cfg(all(test, any(feature = "fjall", feature = "sqlite")))]
+    pub(crate) fn into_writes(mut self) -> Writes<E::Keyspace> {
         E::arrange(&mut self.writes);
-        let writes = std::slice::from_mut(&mut self.writes);
-        self.engine.apply(writes, Durability::Buffer)
+        self.writes
     }
 }
 

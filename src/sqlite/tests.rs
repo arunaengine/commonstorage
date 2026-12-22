@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use byteview::ByteView;
 use rusqlite::Connection;
 
+use crate::buffered::Applier;
 use crate::engine::{Engine, KeyBounds, Reader, Table, Writer};
 use crate::sqlite::Sqlite;
 use crate::sqlite::pool::{SqliteSnapshot, run};
@@ -62,7 +63,8 @@ fn table(adapter: &Sqlite) -> SqliteTable {
 fn put(adapter: &Sqlite, table: &SqliteTable, key: u32, value: Vec<u8>) -> Result<()> {
     let mut batch = adapter.batch()?;
     batch.write(table, key.to_be_bytes().into(), Some(value.into()));
-    batch.apply().map(drop)
+    let writes = &mut [batch.into_writes()];
+    adapter.apply(writes, Durability::Buffer).map(drop)
 }
 
 /// Stored files must stay readable, so none of this may change without a new layout number.
@@ -339,7 +341,8 @@ fn free_space_returns() {
             let key = (number * 100 + row).to_be_bytes();
             batch.write(&table, key.into(), Some(vec![7_u8; 4_000].into()));
         }
-        batch.apply().unwrap();
+        let writes = &mut [batch.into_writes()];
+        adapter.apply(writes, Durability::Buffer).unwrap();
     }
     adapter.trim_journal().unwrap();
     let length = || place.file("database.sqlite").metadata().unwrap().len();

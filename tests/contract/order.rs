@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Order of keys and the edges of ranges.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound::{Excluded, Included, Unbounded};
+use std::ops::RangeBounds;
 
 use commonstorage::Readable;
 
@@ -168,6 +169,59 @@ pub fn matches_ordered_map(place: &Place) {
         assert_eq!(table.contains_key(&picked).unwrap(), stored.is_some());
         let size = stored.map(|value| value.len() as u32);
         assert_eq!(table.size_of(&picked).unwrap(), size);
+    }
+}
+
+/// A range of a transaction shows the stored rows with its own writes over them, from both ends
+/// in any turn.
+pub fn own_writes_merge(place: &Place) {
+    let database = place.open();
+    let table = rows(&database, "rows");
+    let mut numbers = Numbers::new(11);
+    let key = |number: u64| format!("{number:02}").into_bytes();
+    let mut model = BTreeMap::new();
+    let mut batch = database.batch();
+    for number in (0..60).filter(|number| number % 3 != 0) {
+        batch.insert(&table, key(number), "stored");
+        model.insert(key(number), b"stored".to_vec());
+    }
+    batch.commit().unwrap();
+    for round in 0..300 {
+        let mut transaction = database.transaction().unwrap();
+        let mut model = model.clone();
+        for _ in 0..numbers.below(25) {
+            let picked = key(numbers.below(60));
+            if numbers.below(2) == 0 {
+                transaction.remove(&table, picked.clone());
+                model.remove(&picked);
+            } else {
+                let value = numbers.below(100).to_string();
+                transaction.insert(&table, picked.clone(), value.clone());
+                model.insert(picked, value.into_bytes());
+            }
+        }
+        let mut bound = || match (numbers.below(3), key(numbers.below(60))) {
+            (0, _) => Unbounded,
+            (1, key) => Included(key),
+            (_, key) => Excluded(key),
+        };
+        let bounds = (bound(), bound());
+        let mut range = transaction.range(&table, bounds.clone());
+        let within = |key: &Vec<u8>| bounds.contains(key);
+        let mut expected: VecDeque<_> = model.into_iter().filter(|(key, _)| within(key)).collect();
+        loop {
+            let (found, wanted) = match numbers.below(2) {
+                0 => (range.next(), expected.pop_front()),
+                _ => (range.next_back(), expected.pop_back()),
+            };
+            let found = found.map(|row| row.into_inner().unwrap());
+            let found = found.map(|(key, value)| (key.to_vec(), value.to_vec()));
+            assert_eq!(found, wanted, "round {round}");
+            if wanted.is_none() {
+                break;
+            }
+        }
+        assert!(range.next().is_none() && range.next_back().is_none());
     }
 }
 

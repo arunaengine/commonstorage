@@ -69,6 +69,7 @@ contract! {
         order::prefix_ends_right,
         order::both_ends_meet,
         order::matches_ordered_map,
+        order::own_writes_merge,
         order::many_rows_stream,
         order::values_keep_bytes,
         keyspaces::names_are_separate,
