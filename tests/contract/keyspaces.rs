@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Keyspaces: names, deletion, clearing and upkeep.
 
-use commonstorage::{Database, ErrorKind, KeyspaceOptions, Readable};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use commonstorage::{Database, ErrorKind, KeyspaceOptions, OpenOptions, Readable};
 
 use crate::support::{Place, collect, rows, text};
 
@@ -90,6 +92,37 @@ pub fn clear_removes_rows(place: &Place) {
     table.insert("new", "row").unwrap();
     assert_eq!(table.iter().count(), 1);
     assert_eq!(text(kept.get("key").unwrap()).unwrap(), "kept");
+}
+
+/// A snapshot opened after a clear shows it, also while another thread commits. The commits are
+/// long and follow each other at once, so that a clear ends within one.
+pub fn clear_hides_rows(place: &Place) {
+    let options = OpenOptions::new().transactions(false);
+    let database = place.open_with(options).unwrap();
+    let (table, other) = (rows(&database, "rows"), rows(&database, "other"));
+    let mut batches = Vec::new();
+    for _ in 0..60 {
+        let mut batch = database.batch();
+        for row in 0..3_000_u32 {
+            batch.insert(&other, row.to_be_bytes(), "row");
+        }
+        batches.push(batch);
+    }
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for batch in batches {
+                batch.commit().unwrap();
+            }
+            done.store(true, Ordering::Release);
+        });
+        while !done.load(Ordering::Acquire) {
+            table.insert("key", "row").unwrap();
+            table.clear().unwrap();
+            let hidden = database.snapshot().is_empty(&table).unwrap();
+            assert!(hidden, "a cleared row is still visible");
+        }
+    });
 }
 
 pub fn upkeep_changes_nothing(place: &Place) {

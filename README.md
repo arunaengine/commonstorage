@@ -34,6 +34,8 @@ The words below bind every adapter. A caller may rely on them and on nothing els
   which the database neither reads nor changes nor counts in `disk_bytes`. `DatabaseKind::owns_file` tells its own files
   from others.
 - One folder is open at most once, also within one process. A second open fails with `Locked`.
+- A folder stays open until the last `Database`, `Keyspace`, batch, transaction and range of it is dropped. A `Snapshot`
+  may keep it open too.
 - A folder with the files of two databases is refused with `Mismatch`.
 - A database opened with `read_only` refuses every change with `Invalid`. Opening it may still finish what a crash left,
   so its files can change while its rows do not.
