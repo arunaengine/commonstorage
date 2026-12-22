@@ -10,6 +10,7 @@ use crate::error::{Error, Result};
 #[cfg(feature = "fjall")]
 use crate::fjall::{Fjall, read_row};
 use crate::keyspace::Keyspace;
+use crate::overlay::Overlay;
 use crate::paged::{LateRow, PagedRows, PagedValue, Pair};
 
 /// Reads that a snapshot and a write transaction have in common.
@@ -186,6 +187,7 @@ pub struct Rows(RowSource);
 
 enum RowSource {
     Paged(Box<PagedRows>),
+    Overlaid(Box<Overlay>),
     Failed(Option<Error>),
     /// Fjall removes a file once its last reader ends, also after the database was opened anew
     /// and uses that name again. So a range keeps its database open.
@@ -204,6 +206,10 @@ impl Rows {
 
     pub(crate) fn paged(rows: PagedRows) -> Self {
         Self(RowSource::Paged(Box::new(rows)))
+    }
+
+    pub(crate) fn overlaid(rows: Overlay) -> Self {
+        Self(RowSource::Overlaid(Box::new(rows)))
     }
 
     pub(crate) fn failed(error: Error) -> Self {
@@ -232,6 +238,7 @@ impl Iterator for Rows {
             #[cfg(feature = "fjall")]
             RowSource::Fjall { rows, .. } => rows.next().map(|row| Row::from_read(read_row(row))),
             RowSource::Paged(rows) => rows.next().map(|row| Row::from_page(row, rows)),
+            RowSource::Overlaid(rows) => rows.take(false),
             RowSource::Failed(error) => error.take().map(|error| Row(RowData::Failed(error))),
         }
     }
@@ -246,6 +253,7 @@ impl DoubleEndedIterator for Rows {
                 rows.next_back().map(|row| Row::from_read(read_row(row)))
             }
             RowSource::Paged(rows) => rows.next_back().map(|row| Row::from_page(row, rows)),
+            RowSource::Overlaid(rows) => rows.take(true),
             RowSource::Failed(error) => error.take().map(|error| Row(RowData::Failed(error))),
         }
     }
@@ -268,6 +276,19 @@ impl Row {
             Ok((key, value)) => RowData::Pair(key, value),
             Err(error) => RowData::Failed(error),
         })
+    }
+
+    pub(crate) fn pair(key: ByteView, value: ByteView) -> Self {
+        Self(RowData::Pair(key, value))
+    }
+
+    /// The key without taking the row, or `None` after a failed read.
+    pub(crate) fn known_key(&self) -> Option<&ByteView> {
+        match &self.0 {
+            RowData::Pair(key, _) => Some(key),
+            RowData::Late(row) => Some(&row.key),
+            RowData::Failed(_) => None,
+        }
     }
 
     /// Takes a row of a page, whose value may still wait to be read.

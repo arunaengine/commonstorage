@@ -17,6 +17,7 @@ mod keyspace;
 mod memory;
 #[cfg(feature = "tools")]
 pub mod migrate;
+mod overlay;
 mod paged;
 mod read;
 #[cfg(feature = "sqlite")]
