@@ -36,6 +36,10 @@ const BLOCK_BYTES: u32 = 4 << 20;
 /// Fjall slows writes down at 20 tables in the first level and stops them at 30, so merging has
 /// to begin well before.
 const FIRST_TABLES: u8 = 16;
+/// Fjall's own size of a memtable, and the least target size of a table. Fjall merges nothing
+/// into tables of more than 50 times that size, which one memtable must stay well below.
+const BUFFER_BYTES: u64 = 64 << 20;
+const TABLE_BYTES: u64 = 1 << 20;
 /// Sealed memtables and runs in the first level from which a commit waits. Fjall waits from 4 and
 /// 30, and while a commit is written two more memtables and four more runs can come.
 const SEALED_MEMTABLES: usize = 2;
@@ -595,9 +599,11 @@ fn create_options(options: &KeyspaceOptions) -> KeyspaceCreateOptions {
         created = created.data_block_size_policy(BlockSizePolicy::all(bytes));
     }
     if let Some(shape) = options.levels {
+        let buffer = options.buffer_bytes.unwrap_or(BUFFER_BYTES);
+        let least = (buffer / 8).max(TABLE_BYTES);
         let strategy = Leveled::default()
             .with_l0_threshold(shape.first_tables.clamp(1, FIRST_TABLES))
-            .with_table_target_size(shape.table_bytes)
+            .with_table_target_size(shape.table_bytes.max(least))
             .with_level_ratio_policy(vec![shape.growth]);
         created = created.compaction_strategy(Arc::new(strategy));
     }

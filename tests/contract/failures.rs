@@ -235,6 +235,36 @@ pub fn large_hints_ignored(place: &Place) {
     assert_eq!(text(table.get("key").unwrap()).unwrap(), "39");
 }
 
+/// Tables far smaller than the rows that are written at once hold back no merging, so writers
+/// never wait for it in vain.
+pub fn tiny_tables_ignored(place: &Place) {
+    let database = place.open();
+    let (ended_tx, ended) = std::sync::mpsc::channel();
+    for (name, buffer) in [("default", None), ("tiny", Some(1))] {
+        let mut hints = KeyspaceOptions::default().levels(LevelShape {
+            first_tables: 1,
+            table_bytes: 1,
+            growth: 10.0,
+        });
+        hints.buffer_bytes = buffer;
+        let table = database.keyspace(name, hints).unwrap();
+        let ended_tx = ended_tx.clone();
+        // A writer that waits for ever must fail the test and not hold it, so nobody joins it.
+        std::thread::spawn(move || {
+            for number in 0..60_u32 {
+                table.insert("key", number.to_string()).unwrap();
+                table.insert(number.to_be_bytes(), [7; 1_000]).unwrap();
+                table.flush().unwrap();
+            }
+            ended_tx.send(text(table.get("key").unwrap())).unwrap();
+        });
+    }
+    for _ in 0..2 {
+        let last = ended.recv_timeout(std::time::Duration::from_secs(20));
+        assert_eq!(last.expect("a writer waits for ever").unwrap(), "59");
+    }
+}
+
 /// Sizes and thread numbers are hints, however small.
 pub fn hints_never_fail(place: &Place) {
     let smallest = OpenOptions::new()

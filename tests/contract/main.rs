@@ -142,6 +142,7 @@ contract! {
         failures::owns_all_files,
         failures::hints_never_fail,
         failures::large_hints_ignored,
+        failures::tiny_tables_ignored,
         failures::damage_is_reported,
     ],
     slow: [
