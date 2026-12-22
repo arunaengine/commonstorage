@@ -32,7 +32,10 @@ impl SqliteSnapshot {
             }
             run(&connection, "BEGIN")?;
             // Only the first read fixes the state. This one loads no page of a table.
-            run(&connection, "SELECT 1 FROM database WHERE 0")
+            (connection.prepare_cached("SELECT 1 FROM database WHERE 0"))
+                .and_then(|mut statement| statement.exists([]))
+                .map(drop)
+                .map_err(named_error)
         };
         let stored = || read_sequence(&connection);
         let numbers = &state.journal.numbers;
