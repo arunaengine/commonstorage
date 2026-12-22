@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockWriteGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use byteview::ByteView;
 use fjall::compaction::Leveled;
@@ -39,13 +39,15 @@ const FIRST_TABLES: u8 = 16;
 /// The least number of Fjall's threads. One that puts work into their full queue waits for the
 /// others to empty it, and if all of them do, no write ends any more.
 const WORKER_THREADS: usize = 4;
-/// The least and the largest target size of a table. Fjall flushes into tables of up to 64 MiB, and
-/// it merges nothing into more than 50 times the target size at once, so that must hold several.
+/// The least and the largest target size of a table. Below, Fjall often cannot merge the tables of
+/// a flush, and above, it cannot reckon with the sizes of the levels.
 const TABLE_BYTES: [u64; 2] = [8 << 20, 1 << 40];
 /// Sealed memtables and runs in the first level from which a commit waits. Fjall waits from 4 and
 /// 30, and while a commit is written two more memtables and four more runs can come.
 const SEALED_MEMTABLES: usize = 2;
 const FIRST_RUNS: usize = 26;
+/// How long a commit waits for Fjall before the adapter merges a full first level by itself.
+const STALLED: Duration = Duration::from_secs(1);
 /// Bytes of new rows after which the pin is renewed. A commit counts for some more, so that it
 /// is renewed at least every 64 commits.
 const PINNED_BYTES: u64 = 1 << 20;
@@ -150,9 +152,13 @@ impl Fjall {
     /// Waits until Fjall has flushed and merged enough of the tables to take more rows. Fjall
     /// itself waits for that within a commit, and forever once the thread that flushes has failed.
     fn make_room(&self, tables: &[FjallTable]) -> Result<()> {
+        let start = Instant::now();
         for table in tables {
             while !table.has_room() {
                 self.persist(Durability::Buffer)?;
+                if start.elapsed() >= STALLED {
+                    table.merge_first_level()?;
+                }
                 std::thread::sleep(FLUSH_POLL);
             }
         }
@@ -398,6 +404,22 @@ impl FjallTable {
     fn has_room(&self) -> bool {
         self.rows.sealed_memtable_count() < SEALED_MEMTABLES
             && self.rows.tree.l0_run_count() < FIRST_RUNS
+    }
+
+    /// Fjall leaves a full first level alone while a lower level is further above its size, also if
+    /// it can merge nothing there. Here no level below the next one counts, and that one hardly.
+    /// Does nothing while Fjall works on the two.
+    fn merge_first_level(&self) -> Result<()> {
+        if self.rows.tree.l0_run_count() < FIRST_RUNS {
+            return Ok(());
+        }
+        let strategy = Leveled::default()
+            .with_l0_threshold(1)
+            .with_table_target_size(256 << 20)
+            .with_level_ratio_policy(vec![1e6]);
+        let tracker = &self.database.inner().supervisor.snapshot_tracker;
+        let merged = (self.rows.tree).compact(Arc::new(strategy), tracker.get_seqno_safe_to_gc());
+        merged.map_err(|error| tree_error(error).unapplied())
     }
 
     fn rows_at(&self, sequence: u64, pin: Arc<fjall::Snapshot>, bounds: KeyBounds<'_>) -> Rows {
@@ -669,10 +691,12 @@ mod tests {
 
     use crate::buffered::Applier;
     use crate::engine::{AnyKeyspace, Engine, Writer};
-    use crate::fjall::{FLUSH_POLL, Fjall, FjallTable, PAUSE, PINNED_BYTES};
+    use crate::fjall::{
+        CompressionPolicy, FLUSH_POLL, Fjall, FjallTable, KeyspaceCreateOptions, Leveled, PAUSE,
+        PINNED_BYTES,
+    };
     use crate::{
-        Compression, Database, DatabaseKind, Durability, Keyspace, KeyspaceOptions, LevelShape,
-        OpenOptions, Readable,
+        Database, DatabaseKind, Durability, Keyspace, KeyspaceOptions, OpenOptions, Readable,
     };
 
     fn open(folder: &Path) -> (Database, Keyspace) {
@@ -937,21 +961,26 @@ mod tests {
         );
     }
 
-    /// Large commits become large tables, and those must not stop the merging for good.
+    /// Large commits become large tables that Fjall merges no more in a keyspace with small ones,
+    /// which may be an old one. Commits go on all the same.
     #[test]
     fn large_tables_merge() {
         use fjall::AbstractTree;
 
         let folder = tempfile::tempdir().unwrap();
-        let (database, _table) = open(folder.path());
-        let shape = LevelShape {
-            first_tables: 1,
-            table_bytes: 1,
-            growth: 2.0,
+        let (database, rows) = open(folder.path());
+        let options = || {
+            let small = Leveled::default().with_table_target_size(1 << 20);
+            let small = small
+                .with_l0_threshold(1)
+                .with_level_ratio_policy(vec![2.0]);
+            KeyspaceCreateOptions::default()
+                .data_block_compression_policy(CompressionPolicy::disabled())
+                .compaction_strategy(Arc::new(small))
         };
-        let options = KeyspaceOptions::default().buffer_bytes(8 << 20);
-        let options = options.compression(Compression::Never).levels(shape);
-        let table = database.keyspace("large", options).unwrap();
+        let fjall = adapter(&database, &rows).database.inner();
+        fjall.keyspace("large", options).unwrap();
+        let table = (database.keyspace("large", KeyspaceOptions::default())).unwrap();
         let (ended_tx, ended) = mpsc::channel();
         std::thread::spawn(move || {
             let rows = &adapter(&database, &table).rows;
@@ -973,7 +1002,7 @@ mod tests {
             }
             ended_tx.send(()).unwrap();
         });
-        (ended.recv_timeout(Duration::from_secs(120))).expect("a commit waits for ever");
+        (ended.recv_timeout(Duration::from_secs(60))).expect("a commit waits for ever");
     }
 
     /// Three flushes that hang leave a thread for the work of another keyspace.

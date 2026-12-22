@@ -140,8 +140,6 @@ The adapter works around what it can. These cases remain:
 - A database with more than 1,000 keyspaces can hang when it is opened.
 - If about 1,000 commits go over the buffer limit of a keyspace during one long flush, Fjall's threads can end up waiting
   for each other, and no write ends any more. The adapter asks for at least four threads, so that this is unlikely.
-- Fjall does no merge that takes in more than 50 times the size in `LevelShape::table_bytes`. A keyspace in which only
-  such merges are left takes no more rows at last. The adapter raises a size below 8 MiB to that.
 
 ## Hints
 
