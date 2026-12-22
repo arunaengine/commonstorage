@@ -55,3 +55,8 @@ required-features = ["tools"]
 name = "overhead"
 harness = false
 required-features = ["fjall", "sqlite"]
+
+[[bench]]
+name = "parallel"
+harness = false
+required-features = ["fjall", "sqlite"]
