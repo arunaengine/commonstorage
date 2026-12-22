@@ -483,3 +483,439 @@ impl RowWriter {
         self.batch.take().map_or(Ok(()), WriteBatch::commit)
     }
 }
+
+/// Reads a backup record by record and refuses bad structure, wrong counts, a wrong checksum and
+/// trailing bytes. It reads in small pieces, so give it a `BufReader`.
+pub struct BackupReader<R: Read> {
+    input: R,
+    hasher: Hasher,
+    created_unix_seconds: u64,
+    seen_keyspaces: HashSet<String>,
+    open_entries: Option<u64>,
+    keyspace_count: u64,
+    entry_count: u64,
+    finished: bool,
+}
+
+impl<R: Read> BackupReader<R> {
+    pub fn new(mut input: R) -> Result<Self, BackupError> {
+        let mut magic = vec![0_u8; MAGIC.len()];
+        input.read_exact(&mut magic)?;
+        if magic.as_slice() != MAGIC {
+            return Err(BackupError::InvalidMagic);
+        }
+        let version = u16::from_be_bytes(read_array(&mut input)?);
+        if version != VERSION {
+            return Err(BackupError::UnsupportedVersion(version));
+        }
+        let created_unix_seconds = u64::from_be_bytes(read_array(&mut input)?);
+        Ok(Self {
+            input,
+            hasher: Hasher::new(),
+            created_unix_seconds,
+            seen_keyspaces: HashSet::new(),
+            open_entries: None,
+            keyspace_count: 0,
+            entry_count: 0,
+            finished: false,
+        })
+    }
+
+    pub fn stats(&self) -> BackupStats {
+        BackupStats {
+            created_unix_seconds: self.created_unix_seconds,
+            keyspace_count: self.keyspace_count,
+            entry_count: self.entry_count,
+        }
+    }
+
+    /// The next record, or `None` once the footer matched and no bytes follow it.
+    pub fn next_record(&mut self) -> Result<Option<BackupRecord>, BackupError> {
+        self.next_with(|_| Ok(None::<std::io::Sink>))
+    }
+
+    /// Like [`Self::next_record`], but when `sink` answers a writer for an entry's key, the value
+    /// streams into it piece by piece and the returned entry holds an empty value.
+    pub fn next_with<W: Write>(
+        &mut self,
+        sink: impl FnOnce(&[u8]) -> Result<Option<W>, BackupError>,
+    ) -> Result<Option<BackupRecord>, BackupError> {
+        if self.finished {
+            return Ok(None);
+        }
+        let tag = match read_array::<1>(&mut self.input) {
+            Ok([tag]) => tag,
+            Err(error) if error.kind() == ErrorKind::UnexpectedEof => {
+                return Err(BackupError::InvalidStructure("missing footer record"));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        match tag {
+            RECORD_BEGIN_KEYSPACE => self.read_begin(tag).map(Some),
+            RECORD_ENTRY => {
+                let Some(count) = self.open_entries else {
+                    return Err(BackupError::InvalidStructure(
+                        "encountered an entry outside a keyspace section",
+                    ));
+                };
+                self.hasher.update(&[tag]);
+                let key = self.read_hashed_bytes(MAX_KEY_BYTES)?;
+                let value = match sink(&key)? {
+                    Some(mut out) => {
+                        self.copy_hashed(&mut out)?;
+                        Vec::new()
+                    }
+                    None => self.read_hashed_bytes(MAX_VALUE_BYTES)?,
+                };
+                self.open_entries = Some(count + 1);
+                self.entry_count += 1;
+                Ok(Some(BackupRecord::Entry { key, value }))
+            }
+            RECORD_END_KEYSPACE => {
+                let Some(count) = self.open_entries.take() else {
+                    return Err(BackupError::InvalidStructure(
+                        "encountered end-of-keyspace outside a keyspace section",
+                    ));
+                };
+                self.hasher.update(&[tag]);
+                let expected = self.read_hashed_u64()?;
+                if count != expected {
+                    return Err(BackupError::InvalidStructure(
+                        "keyspace entry count did not match the section footer",
+                    ));
+                }
+                Ok(Some(BackupRecord::EndKeyspace))
+            }
+            RECORD_FOOTER => {
+                self.read_footer()?;
+                self.finished = true;
+                Ok(None)
+            }
+            _ => Err(BackupError::InvalidStructure("unknown record tag")),
+        }
+    }
+
+    /// Restores the files of the keyspace that just began into `root` and reads up to its end, as
+    /// [`BackupWriter::tree`] wrote them. Each file is synced, the folders are not:
+    /// [`Staging::publish`] does that.
+    ///
+    /// A path that leaves `root` is refused, and so is one `accept` does not take. No file is
+    /// replaced. Give it a new folder, since it follows links that are there already.
+    pub fn tree(&mut self, root: &Path, accept: impl Fn(&str) -> bool) -> Result<(), BackupError> {
+        if self.open_entries.is_none() {
+            return Err(BackupError::InvalidStructure("no keyspace is open"));
+        }
+        std::fs::create_dir_all(root)?;
+        loop {
+            let mut value = None;
+            let record = self.next_with(|key| {
+                let created = TreeValue::create(root, key, &accept)?;
+                Ok(Some(value.insert(created)))
+            })?;
+            // Through the handle that wrote, since Windows syncs no file opened to be read.
+            if let Some(TreeValue::File(file)) = value {
+                file.sync_all()?;
+            }
+            if record == Some(BackupRecord::EndKeyspace) {
+                return Ok(());
+            }
+        }
+    }
+
+    fn read_begin(&mut self, tag: u8) -> Result<BackupRecord, BackupError> {
+        if self.open_entries.is_some() {
+            return Err(BackupError::InvalidStructure(
+                "encountered a new keyspace before closing the previous keyspace",
+            ));
+        }
+        self.hasher.update(&[tag]);
+        let name = String::from_utf8(self.read_hashed_bytes(MAX_NAME_BYTES)?)
+            .map_err(|_| BackupError::InvalidKeyspaceName)?;
+        if !self.seen_keyspaces.insert(name.clone()) {
+            return Err(BackupError::DuplicateKeyspace(name));
+        }
+        self.open_entries = Some(0);
+        self.keyspace_count += 1;
+        Ok(BackupRecord::Keyspace(name))
+    }
+
+    fn read_footer(&mut self) -> Result<(), BackupError> {
+        if self.open_entries.is_some() {
+            return Err(BackupError::InvalidStructure(
+                "encountered footer before closing the active keyspace",
+            ));
+        }
+        let keyspace_count = u64::from_be_bytes(read_array(&mut self.input)?);
+        let entry_count = u64::from_be_bytes(read_array(&mut self.input)?);
+        let checksum: [u8; 32] = read_array(&mut self.input)?;
+        if self.keyspace_count != keyspace_count {
+            return Err(BackupError::InvalidStructure(
+                "keyspace count did not match the footer",
+            ));
+        }
+        if self.entry_count != entry_count {
+            return Err(BackupError::InvalidStructure(
+                "entry count did not match the footer",
+            ));
+        }
+        if *self.hasher.finalize().as_bytes() != checksum {
+            return Err(BackupError::ChecksumMismatch);
+        }
+        let mut trailing = [0_u8; 1];
+        match self.input.read(&mut trailing)? {
+            0 => Ok(()),
+            _ => Err(BackupError::InvalidStructure(
+                "the backup has trailing bytes after the footer",
+            )),
+        }
+    }
+
+    fn read_hashed_u64(&mut self) -> Result<u64, BackupError> {
+        let bytes = read_array(&mut self.input)?;
+        self.hasher.update(&bytes);
+        Ok(u64::from_be_bytes(bytes))
+    }
+
+    /// Reads a length-prefixed field of at most `limit` bytes, refused at its length prefix;
+    /// memory grows with the bytes that arrive, never with the length a corrupt stream claims.
+    fn read_hashed_bytes(&mut self, limit: u64) -> Result<Vec<u8>, BackupError> {
+        let len = self.read_hashed_u64()?;
+        if len > limit {
+            return Err(BackupError::InvalidStructure(
+                "a field is longer than the format allows",
+            ));
+        }
+        let mut bytes = Vec::new();
+        let read = (&mut self.input).take(len).read_to_end(&mut bytes)?;
+        if read as u64 != len {
+            return Err(cut_field());
+        }
+        self.hasher.update(&bytes);
+        Ok(bytes)
+    }
+
+    fn copy_hashed(&mut self, out: &mut impl Write) -> Result<(), BackupError> {
+        let len = self.read_hashed_u64()?;
+        let mut out = Hashed {
+            out,
+            hasher: &mut self.hasher,
+        };
+        if std::io::copy(&mut (&mut self.input).take(len), &mut out)? != len {
+            return Err(cut_field());
+        }
+        Ok(())
+    }
+}
+
+/// Refuses to write what the reader would refuse to read.
+fn check_length(bytes: &[u8], limit: u64) -> Result<(), BackupError> {
+    match bytes.len() as u64 > limit {
+        true => Err(BackupError::InvalidStructure(
+            "a name or key is longer than the format allows",
+        )),
+        false => Ok(()),
+    }
+}
+
+fn cut_field() -> BackupError {
+    std::io::Error::new(
+        ErrorKind::UnexpectedEof,
+        "a field of the backup ended early",
+    )
+    .into()
+}
+
+fn read_array<const N: usize>(input: &mut impl Read) -> Result<[u8; N], std::io::Error> {
+    let mut bytes = [0_u8; N];
+    input.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(unix)]
+fn file_identity(metadata: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.dev(), metadata.ino())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BackupError, BackupReader, BackupRecord, BackupWriter, consistent_snapshots, same_instant,
+    };
+    use crate::{Database, KeyspaceOptions};
+
+    fn sample_backup() -> Vec<u8> {
+        let mut writer = BackupWriter::new(Vec::new(), 7).unwrap();
+        writer.begin_keyspace("a").unwrap();
+        writer.entry(b"k1", b"v1").unwrap();
+        writer.entry(b"k2", b"v2").unwrap();
+        writer.end_keyspace().unwrap();
+        writer.finish().unwrap().0
+    }
+
+    fn read_all(bytes: &[u8]) -> Result<Vec<BackupRecord>, BackupError> {
+        let mut reader = BackupReader::new(bytes)?;
+        let mut records = Vec::new();
+        while let Some(record) = reader.next_record()? {
+            records.push(record);
+        }
+        Ok(records)
+    }
+
+    #[test]
+    fn streamed_entry_matches() {
+        let mut writer = BackupWriter::new(Vec::new(), 7).unwrap();
+        writer.begin_keyspace("a").unwrap();
+        writer.entry_from(b"k1", 2, &b"v1"[..]).unwrap();
+        writer.entry(b"k2", b"v2").unwrap();
+        writer.end_keyspace().unwrap();
+        assert_eq!(writer.finish().unwrap().0, sample_backup());
+        let mut writer = BackupWriter::new(Vec::new(), 7).unwrap();
+        writer.begin_keyspace("a").unwrap();
+        let Err(BackupError::Io(early)) = writer.entry_from(b"k1", 3, &b"v1"[..]) else {
+            panic!("a short source fails the entry");
+        };
+        assert_eq!(early.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn streams_entry_value() {
+        let bytes = sample_backup();
+        let mut reader = BackupReader::new(&bytes[..]).unwrap();
+        let mut sunk = Vec::new();
+        let mut records = Vec::new();
+        while let Some(record) = reader
+            .next_with(|key| Ok((key == b"k2").then_some(&mut sunk)))
+            .unwrap()
+        {
+            records.push(record);
+        }
+        let streamed = BackupRecord::Entry {
+            key: b"k2".to_vec(),
+            value: Vec::new(),
+        };
+        assert_eq!(records[2], streamed);
+        assert_eq!(sunk, b"v2");
+    }
+
+    /// The writer refuses a name and a key that the reader refuses at their length.
+    #[test]
+    fn long_names_refused() {
+        let mut writer = BackupWriter::new(Vec::new(), 7).unwrap();
+        let long = writer.begin_keyspace(&"k".repeat(513));
+        assert!(matches!(long, Err(BackupError::InvalidStructure(_))));
+        writer.begin_keyspace(&"k".repeat(512)).unwrap();
+        let long = writer.entry(&[b'k'; 65_536], b"value");
+        assert!(matches!(long, Err(BackupError::InvalidStructure(_))));
+        writer.entry(&[b'k'; 65_535], b"value").unwrap();
+        writer.end_keyspace().unwrap();
+        assert_eq!(read_all(&writer.finish().unwrap().0).unwrap().len(), 3);
+
+        let mut bytes = sample_backup()[..27].to_vec();
+        bytes.push(1);
+        bytes.extend_from_slice(&513_u64.to_be_bytes());
+        bytes.extend_from_slice(&[b'k'; 513]);
+        let refused = read_all(&bytes);
+        assert!(matches!(refused, Err(BackupError::InvalidStructure(_))));
+    }
+
+    /// A length within the limit with fewer bytes behind it than it claims.
+    #[test]
+    fn claimed_length_bounded() {
+        let mut bytes = sample_backup()[..27].to_vec();
+        bytes.push(1);
+        bytes.extend_from_slice(&200_u64.to_be_bytes());
+        bytes.extend_from_slice(b"ab");
+        assert!(matches!(read_all(&bytes), Err(BackupError::Io(_))));
+    }
+
+    #[test]
+    fn crossed_cut_noticed() {
+        let (first, second) = (Database::memory(), Database::memory());
+        let keyspace = second.keyspace("items", KeyspaceOptions::default());
+        let keyspace = keyspace.unwrap();
+        keyspace.insert("old", "value").unwrap();
+        let databases = [&first, &second];
+
+        let snapshots = consistent_snapshots(&databases).unwrap();
+        assert!(same_instant(&databases, &snapshots).unwrap());
+        keyspace.insert("new", "value").unwrap();
+        assert!(!same_instant(&databases, &snapshots).unwrap());
+
+        let mut writer = BackupWriter::new(Vec::new(), 1).unwrap();
+        writer.database_at(&second, &snapshots[1], "main/").unwrap();
+        let expected = [
+            BackupRecord::Keyspace("main/items".to_string()),
+            BackupRecord::Entry {
+                key: b"old".to_vec(),
+                value: b"value".to_vec(),
+            },
+            BackupRecord::EndKeyspace,
+        ];
+        assert_eq!(read_all(&writer.finish().unwrap().0).unwrap(), expected);
+    }
+
+    #[test]
+    fn writes_file_tree() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(folder.path().join("b/empty")).unwrap();
+        std::fs::write(folder.path().join("b/file"), "inner").unwrap();
+        std::fs::write(folder.path().join("b/file.lock"), "skipped").unwrap();
+        std::fs::write(folder.path().join("a"), "outer").unwrap();
+        let mut writer = BackupWriter::new(Vec::new(), 1).unwrap();
+        writer.begin_keyspace("files").unwrap();
+        let skip = |name: &str| name.ends_with(".lock");
+        writer.tree(folder.path(), skip, |_| ()).unwrap();
+        writer.end_keyspace().unwrap();
+        let mut entries = Vec::new();
+        for record in read_all(&writer.finish().unwrap().0).unwrap() {
+            if let BackupRecord::Entry { key, value } = record {
+                let text = |bytes| String::from_utf8(bytes).unwrap();
+                entries.push((text(key), text(value)));
+            }
+        }
+        let expected = [
+            ("a", "outer"),
+            ("b/", ""),
+            ("b/empty/", ""),
+            ("b/file", "inner"),
+        ];
+        assert_eq!(
+            entries,
+            expected.map(|(key, value)| (key.to_string(), value.to_string()))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tree_refuses_links() {
+        let folder = tempfile::tempdir().unwrap();
+        let kept = folder.path().join("kept");
+        std::fs::write(&kept, "ok").unwrap();
+        std::os::unix::fs::symlink(&kept, folder.path().join("link")).unwrap();
+        let mut writer = BackupWriter::new(Vec::new(), 1).unwrap();
+        writer.begin_keyspace("files").unwrap();
+        let refused = writer.tree(folder.path(), |_| false, |_| ());
+        let Err(BackupError::Io(error)) = refused else {
+            panic!("a link must not be left out silently");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tree_needs_text() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let folder = tempfile::tempdir().unwrap();
+        let name = std::ffi::OsString::from_vec(vec![b'b', b'a', b'd', 0xff]);
+        std::fs::write(folder.path().join(name), "ok").unwrap();
+        let mut writer = BackupWriter::new(Vec::new(), 1).unwrap();
+        writer.begin_keyspace("files").unwrap();
+        let refused = writer.tree(folder.path(), |_| false, |_| ());
+        let Err(BackupError::Io(error)) = refused else {
+            panic!("a name without text must fail the backup");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+}
