@@ -14,6 +14,8 @@ pub mod export;
 #[cfg(feature = "fjall")]
 mod fjall;
 mod group;
+#[cfg(feature = "tools")]
+mod hash;
 mod keyspace;
 mod memory;
 #[cfg(feature = "tools")]

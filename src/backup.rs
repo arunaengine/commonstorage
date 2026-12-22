@@ -7,12 +7,12 @@ use std::io::{BufReader, BufWriter, ErrorKind, Read, Write};
 use std::path::Path;
 use std::time::Duration;
 
-use blake3::Hasher;
 use byteview::ByteView;
 
 use crate::config::{DatabaseKind, Durability, KeyspaceOptions, OpenOptions};
 use crate::database::Database;
 use crate::error::Error;
+use crate::hash::Hasher;
 use crate::keyspace::Keyspace;
 use crate::read::{Readable, Snapshot};
 use crate::staging::Staging;
@@ -31,6 +31,8 @@ const MAX_NAME_BYTES: u64 = 512;
 const MAX_KEY_BYTES: u64 = u16::MAX as u64;
 /// The longest value that is read into memory. One that streams into a writer has no limit.
 const MAX_VALUE_BYTES: u64 = u32::MAX as u64;
+/// A field up to this length is read at once.
+const SHORT_BYTES: u64 = 64 << 10;
 /// Tries and pause between tries to open snapshots of several databases at one instant.
 const CUT_ATTEMPTS: u32 = 1_000;
 const CUT_PAUSE: Duration = Duration::from_millis(1);
@@ -171,7 +173,7 @@ impl<W: Write> BackupWriter<W> {
         out.write_all(&created_unix_seconds.to_be_bytes())?;
         Ok(Self {
             out,
-            hasher: Hasher::new(),
+            hasher: Hasher::default(),
             created_unix_seconds,
             keyspace_count: 0,
             entry_count: 0,
@@ -378,7 +380,7 @@ impl<W: Write> BackupWriter<W> {
                 "finished before closing the active keyspace",
             ));
         }
-        let checksum = *self.hasher.finalize().as_bytes();
+        let checksum = self.hasher.finish();
         self.out.write_all(&[RECORD_FOOTER])?;
         self.out.write_all(&self.keyspace_count.to_be_bytes())?;
         self.out.write_all(&self.entry_count.to_be_bytes())?;
@@ -519,7 +521,7 @@ impl<R: Read> BackupReader<R> {
         let created_unix_seconds = u64::from_be_bytes(read_array(&mut input)?);
         Ok(Self {
             input,
-            hasher: Hasher::new(),
+            hasher: Hasher::default(),
             created_unix_seconds,
             seen_keyspaces: HashSet::new(),
             open_entries: None,
@@ -672,7 +674,7 @@ impl<R: Read> BackupReader<R> {
                 "entry count did not match the footer",
             ));
         }
-        if *self.hasher.finalize().as_bytes() != checksum {
+        if std::mem::take(&mut self.hasher).finish() != checksum {
             return Err(BackupError::ChecksumMismatch);
         }
         let mut trailing = [0_u8; 1];
@@ -700,8 +702,15 @@ impl<R: Read> BackupReader<R> {
             ));
         }
         let mut bytes = Vec::new();
-        let read = (&mut self.input).take(len).read_to_end(&mut bytes)?;
-        if read as u64 != len {
+        if len <= SHORT_BYTES {
+            bytes.resize(len as usize, 0);
+            self.input
+                .read_exact(&mut bytes)
+                .map_err(|error| match error.kind() {
+                    ErrorKind::UnexpectedEof => cut_field(),
+                    _ => error.into(),
+                })?;
+        } else if (&mut self.input).take(len).read_to_end(&mut bytes)? as u64 != len {
             return Err(cut_field());
         }
         self.hasher.update(&bytes);

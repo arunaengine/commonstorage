@@ -3,13 +3,13 @@
 
 use std::path::Path;
 
-use blake3::Hasher;
 use byteview::ByteView;
 
 use crate::backup::{RowWriter, check_empty};
 use crate::config::{DatabaseKind, Durability, KeyspaceOptions, OpenOptions};
 use crate::database::Database;
 use crate::error::{Error, ErrorKind, Result};
+use crate::hash::Hasher;
 use crate::read::{Readable, Snapshot};
 use crate::staging::Staging;
 
@@ -203,7 +203,7 @@ pub(crate) fn read_rows(
     for name in names {
         let stored = source.keyspace(&name, KeyspaceOptions::default())?;
         sink.begin(&name)?;
-        let (mut rows, mut hasher) = (0, Hasher::new());
+        let (mut rows, mut hasher) = (0, Hasher::default());
         for row in snapshot.iter(&stored) {
             let (key, value) = row.into_inner()?;
             // The lengths tell `ab` with `c` from `a` with `bc`.
@@ -215,7 +215,7 @@ pub(crate) fn read_rows(
             sink.row(key, value)?;
         }
         sink.end()?;
-        let hash = *hasher.finalize().as_bytes();
+        let hash = hasher.finish();
         keyspaces.push(KeyspaceRows { name, rows, hash });
     }
     Ok(keyspaces)

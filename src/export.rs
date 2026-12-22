@@ -127,13 +127,15 @@ impl<W: Write> RowSink for Lines<W> {
 
     fn row(&mut self, key: ByteView, value: ByteView) -> Result<()> {
         self.out.write_all(&self.start)?;
-        for (name, bytes) in [("key", &key), ("value", &value)] {
-            write!(self.out, ",\"{name}\":\"")?;
+        let names = [",\"key\":\"", ",\"value\":\""];
+        let text_names = [",\"key_text\":", ",\"value_text\":"];
+        for (at, bytes) in [&key, &value].into_iter().enumerate() {
+            self.out.write_all(names[at].as_bytes())?;
             write_hex(&mut self.out, bytes)?;
             self.out.write_all(b"\"")?;
             let text = std::str::from_utf8(bytes).ok();
             if let Some(text) = text.filter(|text| !text.contains(char::is_control)) {
-                write!(self.out, ",\"{name}_text\":")?;
+                self.out.write_all(text_names[at].as_bytes())?;
                 write_text(&mut self.out, text)?;
             }
         }
@@ -144,12 +146,14 @@ impl<W: Write> RowSink for Lines<W> {
 
 fn write_hex(out: &mut impl Write, bytes: &[u8]) -> std::io::Result<()> {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    for byte in bytes {
-        let digits = [
-            DIGITS[usize::from(byte >> 4)],
-            DIGITS[usize::from(byte & 15)],
-        ];
-        out.write_all(&digits)?;
+    // Many small writes would take longer than the digits.
+    let mut digits = [0; 128];
+    for part in bytes.chunks(digits.len() / 2) {
+        let (pairs, _) = digits.as_chunks_mut();
+        for (byte, pair) in part.iter().zip(pairs) {
+            *pair = [byte >> 4, byte & 15].map(|digit| DIGITS[usize::from(digit)]);
+        }
+        out.write_all(&digits[..part.len() * 2])?;
     }
     Ok(())
 }
