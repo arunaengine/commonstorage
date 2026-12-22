@@ -1,24 +1,27 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The adapter for Fjall. No Fjall type leaves this module except the row types of `Rows`.
 
+use std::collections::HashSet;
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use byteview::ByteView;
 use fjall::compaction::Leveled;
 use fjall::config::{BlockSizePolicy, CompressionPolicy};
 use fjall::{
-    AbstractTree, CompressionType, Database, KeyspaceCreateOptions, LsmError, OptimisticTxDatabase,
-    OptimisticWriteTx, OwnedWriteBatch, PersistMode,
+    AbstractTree, CompressionType, Database, KeyspaceCreateOptions, LsmError, OwnedWriteBatch,
+    PersistMode,
 };
 
+use crate::buffered::{Applier, Batch, Buffered, CommitLog, KeyspaceId, Writes};
 use crate::config::{
     AccessPattern, Compression, Durability, KeyspaceOptions, OpenOptions, Strengths,
 };
-use crate::engine::{Engine, KeyBounds, Reader, Table, Writer};
+use crate::engine::{Engine, KeyBounds, Reader, Table};
 use crate::error::{Error, ErrorKind, Result};
-use crate::read::{Rows, value_size};
+use crate::read::Rows;
 
 /// Key that a checkpoint writes back unchanged, or removes while it is absent.
 const CHECKPOINT: &[u8] = b"\xffcheckpoint";
@@ -33,31 +36,53 @@ pub(crate) struct Fjall(Arc<Open>);
 
 /// Behind one pointer, since every batch and transaction holds it.
 struct Open {
-    database: OptimisticTxDatabase,
+    database: Database,
     transactions: bool,
-    writing: Writing,
+    log: Arc<CommitLog<FjallTable>>,
+    running: Running,
 }
 
-/// The state from before the commit that is being written. A flush can publish a number above
-/// that commit, and a snapshot with such a number would gain its rows later.
-#[derive(Default)]
-struct Writing {
-    order: Mutex<()>,
-    before: RwLock<Option<fjall::Snapshot>>,
+/// The commit that is being written. Upkeep can publish a number above that of the commit, and a
+/// snapshot with such a number would gain its rows later.
+struct Running {
+    /// The commit gets this number or a higher one. The highest of all while none runs.
+    least: AtomicU64,
+    /// The state before the commit, for snapshots with too high a number.
+    before: Mutex<Option<fjall::Snapshot>>,
 }
 
 /// Lets new snapshots see the finished commit, also when it panicked.
-struct Written<'a>(&'a Writing);
+struct Written<'a>(&'a Running);
+
+impl Default for Running {
+    fn default() -> Self {
+        Self {
+            least: AtomicU64::new(u64::MAX),
+            before: Mutex::default(),
+        }
+    }
+}
 
 impl Drop for Written<'_> {
     fn drop(&mut self) {
-        *(self.0.before.write()).unwrap_or_else(PoisonError::into_inner) = None;
+        self.0.least.store(u64::MAX, Ordering::Release);
+        self.0.set_before(None);
+    }
+}
+
+impl Running {
+    fn set_before(&self, before: Option<fjall::Snapshot>) {
+        let mut state = self.before.lock().unwrap_or_else(PoisonError::into_inner);
+        let old = std::mem::replace(&mut *state, before);
+        // Closing a snapshot can take a while.
+        drop(state);
+        drop(old);
     }
 }
 
 impl Fjall {
     pub(crate) fn open(folder: &Path, options: &OpenOptions) -> Result<Self> {
-        let mut builder = OptimisticTxDatabase::builder(folder).manual_journal_persist(true);
+        let mut builder = Database::builder(folder).manual_journal_persist(true);
         if let Some(bytes) = options.cache_bytes {
             builder = builder.cache_size(bytes);
         }
@@ -75,42 +100,40 @@ impl Fjall {
         Ok(Self(Arc::new(Open {
             database: builder.open().map_err(named_error)?,
             transactions: options.transactions,
-            writing: Writing::default(),
+            log: Arc::default(),
+            running: Running::default(),
         })))
     }
 
     fn inner(&self) -> &Database {
-        self.0.database.inner()
+        &self.0.database
     }
 
-    /// Runs one commit at a time, as Fjall does, and keeps the state from before it at hand.
-    fn commit_alone(&self, commit: impl FnOnce() -> Result<()>) -> Result<()> {
-        let _order = (self.0.writing.order.lock()).unwrap_or_else(PoisonError::into_inner);
-        let before = Some(self.inner().snapshot());
-        *(self.0.writing.before.write()).unwrap_or_else(PoisonError::into_inner) = before;
-        let _written = Written(&self.0.writing);
-        commit()
+    /// Runs a change while no commit runs.
+    fn change_alone<T>(&self, change: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _lead = self.0.log.lead();
+        self.change(|_| change())
     }
 
-    /// Reads the state before a running commit, or the current one, with no commit in between.
-    fn stable<T>(
-        &self,
-        before: impl FnOnce(&fjall::Snapshot) -> T,
-        current: impl FnOnce(&Database) -> T,
-    ) -> T {
-        let writing = (self.0.writing.before.read()).unwrap_or_else(PoisonError::into_inner);
-        match &*writing {
-            Some(snapshot) => before(snapshot),
-            None => current(self.inner()),
-        }
+    /// Runs a change for the caller that has the lead and hides it from new snapshots until it is
+    /// done. `change` gets the least number that it can have.
+    fn change<T>(&self, change: impl FnOnce(u64) -> Result<T>) -> Result<T> {
+        let running = &self.0.running;
+        running.set_before(Some(self.inner().snapshot()));
+        let least = self.inner().seqno();
+        // Whoever sees a number above the one of the change also sees this store, since the
+        // change takes its number from the same counter afterwards.
+        running.least.store(least, Ordering::Release);
+        let _written = Written(running);
+        change(least)
     }
 }
 
 impl Engine for Fjall {
     type Keyspace = FjallTable;
     type Snapshot = fjall::Snapshot;
-    type Transaction = FjallTransaction;
-    type Batch = FjallBatch;
+    type Transaction = Buffered<Self>;
+    type Batch = Batch<Self>;
 
     fn open_keyspace(&self, name: &str, options: &KeyspaceOptions) -> Result<FjallTable> {
         let rows = (self.inner())
@@ -132,35 +155,37 @@ impl Engine for Fjall {
     }
 
     fn snapshot(&self) -> Result<fjall::Snapshot> {
-        Ok(self.stable(fjall::Snapshot::clone, Database::snapshot))
+        let snapshot = self.inner().snapshot();
+        let running = &self.0.running;
+        // Every commit with a lower number is finished, and this one is not visible.
+        if snapshot.seqno() <= running.least.load(Ordering::Acquire) {
+            return Ok(snapshot);
+        }
+        let before = (running.before.lock()).unwrap_or_else(PoisonError::into_inner);
+        // Without a state from before, the commit has finished meanwhile and is there as a whole.
+        Ok(before.clone().unwrap_or(snapshot))
     }
 
     fn sequence(&self) -> Result<u64> {
-        Ok(self.stable(fjall::Snapshot::seqno, Database::visible_seqno))
+        let visible = self.inner().visible_seqno();
+        Ok(visible.min(self.0.running.least.load(Ordering::Acquire)))
     }
 
     fn raise_sequence(&self, least: u64) -> Result<()> {
         let supervisor = &self.inner().supervisor;
-        self.commit_alone(|| {
+        self.change_alone(|| {
             supervisor.seqno.fetch_max(least);
             supervisor.snapshot_tracker.set(least);
             Ok(())
         })
     }
 
-    fn batch(&self) -> Result<FjallBatch> {
-        // Fjall checks transactions only against other transactions, so a batch must be one.
-        Ok(match self.0.transactions {
-            true => FjallBatch::Tracked(self.transaction()?),
-            false => FjallBatch::Direct(self.inner().batch(), self.clone()),
-        })
+    fn batch(&self) -> Result<Self::Batch> {
+        Ok(Batch::new(self.clone()))
     }
 
-    fn transaction(&self) -> Result<FjallTransaction> {
-        Ok(FjallTransaction {
-            inner: self.0.database.write_tx().map_err(named_error)?,
-            database: self.clone(),
-        })
+    fn transaction(&self) -> Result<Self::Transaction> {
+        Buffered::begin(self, || self.snapshot())
     }
 
     fn sync(&self, durability: Durability) -> Result<()> {
@@ -211,6 +236,57 @@ impl Engine for Fjall {
     }
 }
 
+impl Applier for Fjall {
+    fn log(&self) -> &Arc<CommitLog<FjallTable>> {
+        &self.0.log
+    }
+
+    /// A row that is written twice in one commit is missing for a moment. Without transactions
+    /// a reader of the latest rows may rely on their order, so there each key comes once.
+    fn joint(&self, commits: &[Writes<FjallTable>]) -> usize {
+        if self.0.transactions || commits.len() < 2 {
+            return commits.len();
+        }
+        let mut written = HashSet::new();
+        let fresh = commits.iter().take_while(|writes| {
+            let key =
+                |row: &'_ crate::buffered::Write| (writes.tables[row.table].id(), row.key.clone());
+            let keys: HashSet<_> = writes.rows.iter().map(key).collect();
+            let fresh = written.is_disjoint(&keys);
+            written.extend(keys);
+            fresh
+        });
+        fresh.count()
+    }
+
+    fn apply(&self, commits: &mut [Writes<FjallTable>], durability: Durability) -> Result<u64> {
+        let rows = commits.iter().map(|writes| writes.rows.len()).sum();
+        let count = commits.len() as u64;
+        let mut batch = OwnedWriteBatch::with_capacity(self.inner().clone(), rows)
+            .durability(Some(persist_mode(durability)));
+        for writes in commits {
+            for row in &mut writes.rows {
+                let table = &writes.tables[row.table].rows;
+                // Open transactions are told of the keys afterwards.
+                let key = match self.0.transactions {
+                    true => row.key.clone(),
+                    false => std::mem::take(&mut row.key),
+                };
+                match row.value.take() {
+                    Some(value) => batch.insert(table, key, value),
+                    None => batch.remove(table, key),
+                }
+            }
+        }
+        self.change(|least| {
+            // The database counts all as one commit, and each raises the sequence.
+            self.inner().supervisor.seqno.fetch_max(least + count - 1);
+            batch.commit().map_err(named_error)?;
+            Ok(least + count)
+        })
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct FjallTable {
     rows: fjall::Keyspace,
@@ -218,6 +294,10 @@ pub(crate) struct FjallTable {
 }
 
 impl Table for FjallTable {
+    fn id(&self) -> KeyspaceId {
+        self.rows.id()
+    }
+
     fn name(&self) -> &str {
         self.rows.name()
     }
@@ -248,7 +328,7 @@ impl Table for FjallTable {
     fn clear(&self) -> Result<()> {
         // In turn with the commits, since one that runs meanwhile shows the state before it to
         // new snapshots.
-        self.database.commit_alone(|| {
+        self.database.change_alone(|| {
             self.database.sync(Durability::SyncAll)?;
             self.rows.clear().map_err(named_error)?;
             self.rows.remove(CHECKPOINT).map_err(named_error)
@@ -278,18 +358,15 @@ impl Table for FjallTable {
     /// Flushes a write newer than every journal that holds the keyspace. A compaction can drop
     /// its newest rows, and Fjall keeps those journals until a table is that new again.
     fn release_journal(&self) -> Result<()> {
-        let mut transaction = (self.database.0.database).write_tx().map_err(named_error)?;
-        // The read turns a concurrent write of the key into a conflict, so no row changes.
-        let stored = fjall::Readable::get(&transaction, &self.rows, CHECKPOINT);
-        match stored.map_err(named_error)? {
-            Some(value) if self.database.0.transactions => {
-                transaction.insert(&self.rows, CHECKPOINT, value);
+        // No commit runs meanwhile, so the row that is read is still the latest.
+        let written = self.database.change_alone(|| {
+            match self.rows.get(CHECKPOINT).map_err(named_error)? {
+                Some(value) => self.rows.insert(CHECKPOINT, value),
+                None => self.rows.remove(CHECKPOINT),
             }
-            Some(_) => {}
-            None => transaction.remove(&self.rows, CHECKPOINT),
-        }
-        // After a conflict the other write is newer still, so the flush covers it as well.
-        transaction.commit().map_err(named_error)?.ok();
+            .map_err(named_error)
+        });
+        written?;
         self.rows.rotate_memtable().map(drop).map_err(named_error)
     }
 
@@ -302,12 +379,6 @@ impl Table for FjallTable {
     }
 }
 
-/// An open Fjall transaction and the database that orders its commit.
-pub(crate) struct FjallTransaction {
-    inner: OptimisticWriteTx,
-    database: Fjall,
-}
-
 impl Reader<FjallTable> for fjall::Snapshot {
     fn sequence(&self) -> u64 {
         self.seqno()
@@ -315,7 +386,8 @@ impl Reader<FjallTable> for fjall::Snapshot {
 
     #[inline]
     fn get(&self, keyspace: &FjallTable, key: &[u8]) -> Result<Option<ByteView>> {
-        read_value(self, keyspace, key)
+        let value = fjall::Readable::get(self, &keyspace.rows, key).map_err(named_error)?;
+        Ok(value.map(Into::into))
     }
 
     #[inline]
@@ -329,103 +401,8 @@ impl Reader<FjallTable> for fjall::Snapshot {
     }
 
     fn range(&self, keyspace: &FjallTable, bounds: KeyBounds<'_>) -> Rows {
-        read_range(self, keyspace, bounds)
-    }
-}
-
-impl Reader<FjallTable> for FjallTransaction {
-    /// Fjall keeps the sequence of an open transaction to itself.
-    fn sequence(&self) -> u64 {
-        0
-    }
-
-    #[inline]
-    fn get(&self, keyspace: &FjallTable, key: &[u8]) -> Result<Option<ByteView>> {
-        read_value(&self.inner, keyspace, key)
-    }
-
-    #[inline]
-    fn contains_key(&self, keyspace: &FjallTable, key: &[u8]) -> Result<bool> {
-        fjall::Readable::contains_key(&self.inner, &keyspace.rows, key).map_err(named_error)
-    }
-
-    /// Reads the whole value, since Fjall notes a value as a read but not a size.
-    fn size_of(&self, keyspace: &FjallTable, key: &[u8]) -> Result<Option<u32>> {
-        let value = read_value(&self.inner, keyspace, key)?;
-        Ok(value.map(|value| value_size(&value)))
-    }
-
-    fn range(&self, keyspace: &FjallTable, bounds: KeyBounds<'_>) -> Rows {
-        read_range(&self.inner, keyspace, bounds)
-    }
-}
-
-#[inline]
-fn read_value(
-    reader: &impl fjall::Readable,
-    keyspace: &FjallTable,
-    key: &[u8],
-) -> Result<Option<ByteView>> {
-    let value = reader.get(&keyspace.rows, key).map_err(named_error)?;
-    Ok(value.map(Into::into))
-}
-
-fn read_range(reader: &impl fjall::Readable, keyspace: &FjallTable, bounds: KeyBounds<'_>) -> Rows {
-    let rows = reader.range::<&[u8], _>(&keyspace.rows, bounds);
-    Rows::fjall(rows, keyspace.database.clone())
-}
-
-impl Writer<FjallTable> for FjallTransaction {
-    #[inline]
-    fn insert(&mut self, keyspace: &FjallTable, key: ByteView, value: ByteView) {
-        self.inner.insert(&keyspace.rows, key, value);
-    }
-
-    #[inline]
-    fn remove(&mut self, keyspace: &FjallTable, key: ByteView) {
-        self.inner.remove(&keyspace.rows, key);
-    }
-
-    fn commit(self, durability: Durability) -> Result<()> {
-        let inner = self.inner.durability(Some(persist_mode(durability)));
-        (self.database).commit_alone(|| match inner.commit().map_err(named_error)? {
-            Ok(()) => Ok(()),
-            Err(fjall::Conflict) => Err(Error::conflict()),
-        })
-    }
-}
-
-pub(crate) enum FjallBatch {
-    /// Written straight to the journal, unseen by transactions.
-    Direct(OwnedWriteBatch, Fjall),
-    Tracked(FjallTransaction),
-}
-
-impl Writer<FjallTable> for FjallBatch {
-    #[inline]
-    fn insert(&mut self, keyspace: &FjallTable, key: ByteView, value: ByteView) {
-        match self {
-            Self::Direct(batch, _) => batch.insert(&keyspace.rows, key, value),
-            Self::Tracked(transaction) => transaction.insert(keyspace, key, value),
-        }
-    }
-
-    #[inline]
-    fn remove(&mut self, keyspace: &FjallTable, key: ByteView) {
-        match self {
-            Self::Direct(batch, _) => batch.remove(&keyspace.rows, key),
-            Self::Tracked(transaction) => transaction.remove(keyspace, key),
-        }
-    }
-
-    fn commit(self, durability: Durability) -> Result<()> {
-        match self {
-            Self::Direct(batch, database) => {
-                let batch = batch.durability(Some(persist_mode(durability)));
-                database.commit_alone(|| batch.commit().map_err(named_error))
-            }
-            Self::Tracked(transaction) => transaction.commit(durability),
-        }
+        let rows = fjall::Readable::range::<&[u8], _>(self, &keyspace.rows, bounds);
+        Rows::fjall(rows, keyspace.database.clone())
     }
 }
 
