@@ -1,0 +1,409 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Opens a database and hands out its keyspaces, snapshots, batches and transactions.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use crate::config::{DatabaseKind, Durability, KeyspaceOptions, OpenOptions, Strengths};
+use crate::engine::{
+    AnyBatch, AnyEngine, AnyKeyspace, AnySnapshot, AnyTransaction, Engine, each_engine, map_engine,
+};
+use crate::error::{Error, ErrorKind, Result};
+use crate::keyspace::Keyspace;
+use crate::memory::Memory;
+use crate::read::Snapshot;
+use crate::sync::SyncGate;
+use crate::write::{WriteBatch, WriteTransaction};
+
+/// The longest keyspace name, in bytes.
+const NAME_BYTES: usize = 255;
+/// Number of the last database this process opened.
+static LAST_ID: AtomicU64 = AtomicU64::new(0);
+
+/// An open database. Clones share it, and it closes when the last clone and keyspace drop.
+#[derive(Clone)]
+pub struct Database(Arc<Shared>);
+
+/// State every handle of one open database shares.
+pub(crate) struct Shared {
+    engine: AnyEngine,
+    id: u64,
+    kind: DatabaseKind,
+    path: Option<PathBuf>,
+    read_only: bool,
+    transactions: bool,
+    /// Latched by the first commit or sync with an unknown outcome.
+    refused: AtomicBool,
+    data_syncs: SyncGate,
+    full_syncs: SyncGate,
+    /// Durable commits and syncs that ran.
+    sync_count: AtomicU64,
+    #[cfg(feature = "test-hooks")]
+    failure: std::sync::Mutex<Option<(Failure, Error)>>,
+}
+
+/// Whether an injected failure hides a change that did not happen or one that did.
+#[cfg(feature = "test-hooks")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Failure {
+    BeforeChange,
+    AfterChange,
+}
+
+impl Database {
+    /// Opens the database of `kind` in `folder`, which must not hold a database of another kind.
+    pub fn open(
+        kind: DatabaseKind,
+        folder: impl AsRef<Path>,
+        options: OpenOptions,
+    ) -> Result<Self> {
+        let folder = folder.as_ref();
+        if kind == DatabaseKind::Memory {
+            return Ok(Self::with_engine(memory_engine(), kind, None, &options));
+        }
+        match DatabaseKind::detect(folder)? {
+            Some(found) if found != kind => {
+                let message = format!("{} holds a {found} database", folder.display());
+                return Err(Error::new(ErrorKind::Mismatch, message));
+            }
+            None if !options.create => {
+                let message = format!("{} holds no database", folder.display());
+                return Err(Error::new(ErrorKind::Missing, message));
+            }
+            _ => {}
+        }
+        let engine = durable_engine(kind, folder, &options)?;
+        Ok(Self::with_engine(
+            engine,
+            kind,
+            Some(folder.to_path_buf()),
+            &options,
+        ))
+    }
+
+    /// Opens whatever durable database `folder` holds and never creates one.
+    pub fn open_existing(folder: impl AsRef<Path>, options: OpenOptions) -> Result<Self> {
+        let folder = folder.as_ref();
+        let kind = DatabaseKind::detect(folder)?.unwrap_or_default();
+        Self::open(kind, folder, options.create(false))
+    }
+
+    /// An empty database that keeps its rows in memory only.
+    pub fn memory() -> Self {
+        let options = OpenOptions::default();
+        Self::with_engine(memory_engine(), DatabaseKind::Memory, None, &options)
+    }
+
+    fn with_engine(
+        engine: AnyEngine,
+        kind: DatabaseKind,
+        path: Option<PathBuf>,
+        options: &OpenOptions,
+    ) -> Self {
+        Self(Arc::new(Shared {
+            engine,
+            id: LAST_ID.fetch_add(1, Ordering::Relaxed) + 1,
+            kind,
+            path,
+            read_only: options.read_only,
+            transactions: options.transactions,
+            refused: AtomicBool::new(false),
+            data_syncs: SyncGate::default(),
+            full_syncs: SyncGate::default(),
+            sync_count: AtomicU64::new(0),
+            #[cfg(feature = "test-hooks")]
+            failure: std::sync::Mutex::default(),
+        }))
+    }
+
+    pub fn kind(&self) -> DatabaseKind {
+        self.0.kind
+    }
+
+    /// A number that only this open database and its clones have in this process.
+    pub fn id(&self) -> u64 {
+        self.0.id
+    }
+
+    /// The folder of the database files; a database in memory has none.
+    pub fn path(&self) -> Option<&Path> {
+        self.0.path.as_deref()
+    }
+
+    pub fn strengths(&self) -> Strengths {
+        each_engine!(AnyEngine, &self.0.engine, engine => engine.strengths())
+    }
+
+    /// Opens the keyspace, or creates it with `options`; an existing one keeps its own options.
+    pub fn keyspace(&self, name: &str, options: KeyspaceOptions) -> Result<Keyspace> {
+        if name.is_empty() || name.len() > NAME_BYTES {
+            let message = "a keyspace name has 1 to 255 bytes";
+            return Err(Error::new(ErrorKind::Invalid, message));
+        }
+        if self.0.read_only && !self.keyspace_exists(name)? {
+            return Err(Error::read_only());
+        }
+        let inner = map_engine!(
+            AnyEngine => AnyKeyspace, &self.0.engine, engine => engine.open_keyspace(name, &options)
+        )?;
+        Ok(Keyspace::new(Arc::clone(&self.0), inner))
+    }
+
+    /// The keyspace if it exists. Unlike [`Self::keyspace`] this never creates one.
+    pub fn existing_keyspace(&self, name: &str) -> Result<Option<Keyspace>> {
+        match self.keyspace_exists(name)? {
+            true => self.keyspace(name, KeyspaceOptions::default()).map(Some),
+            false => Ok(None),
+        }
+    }
+
+    pub fn keyspace_exists(&self, name: &str) -> Result<bool> {
+        each_engine!(AnyEngine, &self.0.engine, engine => engine.has_keyspace(name))
+    }
+
+    /// The names of all keyspaces in byte order.
+    pub fn keyspace_names(&self) -> Result<Vec<String>> {
+        let mut names = each_engine!(AnyEngine, &self.0.engine, engine => engine.keyspace_names())?;
+        names.sort_unstable();
+        Ok(names)
+    }
+
+    /// The state of the last visible commit over all keyspaces. A snapshot that could not be
+    /// opened reports the reason on every read.
+    pub fn snapshot(&self) -> Snapshot {
+        let inner = map_engine!(
+            AnyEngine => AnySnapshot, &self.0.engine, engine => engine.snapshot()
+        );
+        Snapshot::new(self.0.id, inner)
+    }
+
+    /// A number that rises with every visible commit. While it equals [`Snapshot::sequence`] of a
+    /// snapshot, nothing was committed after that snapshot was opened.
+    pub fn sequence(&self) -> Result<u64> {
+        self.0.sequence()
+    }
+
+    /// Raises the sequence to at least `least`, so that a copy goes on where its source ended.
+    /// Call it before the first copied row: only a row written later keeps it over a reopen.
+    pub fn raise_sequence(&self, least: u64) -> Result<()> {
+        self.0.apply(
+            || each_engine!(AnyEngine, &self.0.engine, engine => engine.raise_sequence(least)),
+        )
+    }
+
+    /// Writes that are applied together without a conflict check.
+    pub fn batch(&self) -> WriteBatch {
+        self.0.batch()
+    }
+
+    /// Starts a transaction, whose commit fails if what it read has changed since.
+    pub fn transaction(&self) -> Result<WriteTransaction> {
+        self.0.begin()
+    }
+
+    /// Brings every visible commit to at least `durability`. Callers that wait together share
+    /// one sync, and one without anything to do is skipped. `Buffer` always asks the database,
+    /// may wait for a running sync, and fails if writes are refused.
+    pub fn sync(&self, durability: Durability) -> Result<()> {
+        self.0.sync(durability)
+    }
+
+    /// How often this database made commits durable since it was opened, for tests and reports.
+    pub fn sync_count(&self) -> u64 {
+        self.0.sync_count.load(Ordering::Relaxed)
+    }
+
+    /// Whether writes are refused until the database is reopened.
+    pub fn is_refused(&self) -> bool {
+        self.0.refused.load(Ordering::Acquire)
+    }
+
+    /// Bytes of all files, including the write log.
+    pub fn disk_bytes(&self) -> Result<u64> {
+        each_engine!(AnyEngine, &self.0.engine, engine => engine.disk_bytes())
+    }
+
+    /// Bytes of the write log.
+    pub fn journal_bytes(&self) -> Result<u64> {
+        each_engine!(AnyEngine, &self.0.engine, engine => engine.journal_bytes())
+    }
+
+    /// How many files the write log has; a growing count calls for [`Self::trim_journal`].
+    pub fn journal_files(&self) -> usize {
+        each_engine!(AnyEngine, &self.0.engine, engine => engine.journal_files())
+    }
+
+    /// Bytes of rows held in memory until they are written to their final place.
+    pub fn buffer_bytes(&self) -> u64 {
+        each_engine!(AnyEngine, &self.0.engine, engine => engine.buffer_bytes())
+    }
+
+    /// Drops write log files whose rows have reached their final place. It changes no row.
+    pub fn trim_journal(&self) -> Result<()> {
+        self.0
+            .maintain(|| each_engine!(AnyEngine, &self.0.engine, engine => engine.trim_journal()))
+    }
+
+    /// Makes the next commit or sync report `error`, instead of running or although it ran.
+    #[cfg(feature = "test-hooks")]
+    pub fn fail_next(&self, failure: Failure, error: Error) {
+        let mut next = self.0.failure.lock().unwrap_or_else(|e| e.into_inner());
+        *next = Some((failure, error));
+    }
+}
+
+impl std::fmt::Debug for Database {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Database")
+            .field("kind", &self.0.kind)
+            .field("path", &self.0.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Shared {
+    /// Runs one change of rows. An error with an unknown outcome refuses all later changes, and
+    /// so does a database that refuses writes by itself.
+    pub(crate) fn apply(&self, change: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.check_refused()?;
+        self.with_failure(change).inspect_err(|error| {
+            if !error.is_unapplied() || error.kind() == ErrorKind::Refused {
+                self.refused.store(true, Ordering::Release);
+            }
+        })
+    }
+
+    /// Runs upkeep that changes no row, so that its failure leaves writes possible. Only the
+    /// database itself may refuse them after it.
+    pub(crate) fn maintain(&self, work: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.check_refused()?;
+        work().inspect_err(|_| {
+            let probe = each_engine!(
+                AnyEngine, &self.engine, engine => engine.sync(Durability::Buffer)
+            );
+            let _ = self.note_refusal(probe);
+        })
+    }
+
+    /// Remembers that the database refuses writes, whichever call finds it out.
+    fn note_refusal<T>(&self, result: Result<T>) -> Result<T> {
+        if matches!(&result, Err(error) if error.kind() == ErrorKind::Refused) {
+            self.refused.store(true, Ordering::Release);
+        }
+        result
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Applies a commit and remembers which commits a durable one brought to the disk.
+    pub(crate) fn commit(
+        &self,
+        durability: Durability,
+        commit: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        if durability == Durability::Buffer {
+            return self.apply(commit);
+        }
+        let before = self.sequence();
+        self.apply(commit)?;
+        self.sync_count.fetch_add(1, Ordering::Relaxed);
+        if let (Ok(before), Ok(after)) = (before, self.sequence()) {
+            // With exactly one new commit it is this one. Others may not be on disk yet.
+            let covered = if after == before + 1 { after } else { before };
+            self.data_syncs.cover(Some(covered));
+            if durability == Durability::SyncAll {
+                self.full_syncs.cover(Some(covered));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_refused(&self) -> Result<()> {
+        if self.read_only {
+            return Err(Error::read_only());
+        }
+        match self.refused.load(Ordering::Acquire) {
+            true => Err(Error::refused()),
+            false => Ok(()),
+        }
+    }
+
+    #[cfg(not(feature = "test-hooks"))]
+    fn with_failure(&self, change: impl FnOnce() -> Result<()>) -> Result<()> {
+        change()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    fn with_failure(&self, change: impl FnOnce() -> Result<()>) -> Result<()> {
+        let next = (self.failure.lock().unwrap_or_else(|e| e.into_inner())).take();
+        match next {
+            None => change(),
+            Some((Failure::BeforeChange, error)) => Err(error),
+            Some((Failure::AfterChange, error)) => change().and(Err(error)),
+        }
+    }
+
+    pub(crate) fn begin(self: &Arc<Self>) -> Result<WriteTransaction> {
+        if !self.transactions {
+            let message = "the database was opened without transactions";
+            return Err(Error::new(ErrorKind::Invalid, message));
+        }
+        let inner = map_engine!(
+            AnyEngine => AnyTransaction, &self.engine, engine => engine.transaction()
+        );
+        Ok(WriteTransaction::new(
+            Arc::clone(self),
+            self.note_refusal(inner)?,
+        ))
+    }
+
+    pub(crate) fn batch(self: &Arc<Self>) -> WriteBatch {
+        let writes = map_engine!(AnyEngine => AnyBatch, &self.engine, engine => engine.batch());
+        WriteBatch::new(Arc::clone(self), self.note_refusal(writes))
+    }
+
+    fn sequence(&self) -> Result<u64> {
+        each_engine!(AnyEngine, &self.engine, engine => engine.sequence())
+    }
+
+    fn sync(&self, durability: Durability) -> Result<()> {
+        let sync = || {
+            each_engine!(AnyEngine, &self.engine, engine => engine.sync(durability))?;
+            self.sync_count.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        };
+        match durability {
+            Durability::Buffer => self
+                .apply(|| each_engine!(AnyEngine, &self.engine, engine => engine.sync(durability))),
+            Durability::SyncData => self.apply(|| {
+                let covered = self.data_syncs.wait(|| self.sequence(), sync);
+                covered.map(drop)
+            }),
+            Durability::SyncAll => self.apply(|| {
+                let covered = self.full_syncs.wait(|| self.sequence(), sync)?;
+                self.data_syncs.cover(covered);
+                Ok(())
+            }),
+        }
+    }
+}
+
+fn memory_engine() -> AnyEngine {
+    AnyEngine::Memory(Memory::default())
+}
+
+#[allow(unused_variables)]
+fn durable_engine(kind: DatabaseKind, folder: &Path, options: &OpenOptions) -> Result<AnyEngine> {
+    match kind {
+        #[cfg(feature = "fjall")]
+        DatabaseKind::Fjall => crate::fjall::Fjall::open(folder, options).map(AnyEngine::Fjall),
+        #[allow(unreachable_patterns)]
+        other => Err(Error::new(
+            ErrorKind::Unsupported,
+            format!("this build has no {other} adapter"),
+        )),
+    }
+}
