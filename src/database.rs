@@ -364,7 +364,7 @@ impl Shared {
         Ok(sequence)
     }
 
-    fn check_refused(&self) -> Result<()> {
+    pub(crate) fn check_refused(&self) -> Result<()> {
         if self.read_only {
             return Err(Error::read_only());
         }

@@ -333,6 +333,8 @@ impl<T: Table> CommitLog<T> {
         E::arrange(&mut commit.writes);
         while let Some(lead) = self.group.try_lead() {
             if engine.has_room(&commit.writes) {
+                // Another try helps after a conflict, but not once writes are refused.
+                owner.check_refused()?;
                 self.check(commit.reads)?;
                 let writes = std::slice::from_mut(&mut commit.writes);
                 return self.apply_joined(engine, owner, writes, commit.durability);
@@ -348,13 +350,17 @@ impl<T: Table> CommitLog<T> {
         (self.group).wait(member, |commits| self.apply(engine, owner, commits))
     }
 
-    /// Applies what no earlier commit has made invalid and answers each commit.
+    /// Applies what no earlier commit has made invalid and answers each commit. One that lost to
+    /// another of them fails with a conflict also if that one fails later. It only tries again.
     fn apply<E: Applier<Keyspace = T>>(
         &self,
         engine: &E,
         owner: &Shared,
         commits: Vec<Commit<T>>,
     ) -> Vec<Result<()>> {
+        if let Err(refused) = owner.check_refused() {
+            return commits.iter().map(|_| Err(refused.clone())).collect();
+        }
         let durability = commits.iter().map(|commit| commit.durability).max();
         let durability = durability.unwrap_or(Durability::Buffer);
         let reading = commits.iter().any(|commit| commit.reads.is_some());

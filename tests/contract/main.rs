@@ -113,6 +113,7 @@ contract! {
         groups::groups_keep_order,
         groups::conflicts_in_group,
         groups::groups_cause_conflicts,
+        groups::refusal_beats_conflict,
         groups::failure_reaches_members,
         groups::panic_frees_waiters,
         groups::panic_before_turn,

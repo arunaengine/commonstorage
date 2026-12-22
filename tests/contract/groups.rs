@@ -205,6 +205,34 @@ pub fn groups_cause_conflicts(place: &Place) {
     newer.commit().unwrap();
 }
 
+/// A lost transaction in a refused database hears that no other try will help.
+pub fn refusal_beats_conflict(place: &Place) {
+    let database = place.open();
+    let table = rows(&database, "rows");
+    let lost = || {
+        let mut transaction = database.transaction().unwrap();
+        assert_eq!(transaction.get(&table, "key").unwrap(), None);
+        transaction.insert(&table, "mine", "row");
+        transaction
+    };
+    let (waiting, alone) = (lost(), lost());
+    table.insert("key", "other").unwrap();
+    let waited = std::thread::scope(|scope| {
+        let thread = database.hold_commits(|| {
+            let thread = scope.spawn(|| waiting.commit());
+            await_commits(&database, 1);
+            let broken = Error::from(std::io::Error::other("injected by the test"));
+            database.fail_next(Failure::BeforeChange, broken);
+            database.sync(Durability::Buffer).unwrap_err();
+            thread
+        });
+        thread.join().unwrap()
+    });
+    for answer in [waited, alone.commit()] {
+        assert_eq!(answer.unwrap_err().kind(), ErrorKind::Refused);
+    }
+}
+
 /// If the disk fails a group, every member hears of it and none is there.
 pub fn failure_reaches_members(place: &Place) {
     let database = place.open();
