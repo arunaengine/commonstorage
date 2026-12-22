@@ -80,8 +80,8 @@ impl<'a> WriterTurn<'a> {
         }
         self.writer.sequence = sequence;
         self.note_length();
-        if durability > Durability::Buffer && self.journal.check().is_err() {
-            // The log may have a hole before this commit, whatever its own sync reported.
+        if self.journal.check().is_err() {
+            // The log may have a hole before this commit, which ends it for a recovery.
             return Err(Error::new(
                 ErrorKind::Io,
                 "the log is not whole on the disk",
@@ -105,8 +105,8 @@ impl<'a> WriterTurn<'a> {
         connection
             .prepare_cached("UPDATE database SET sequence=?1 WHERE id=0")
             .and_then(|mut statement| statement.execute((stored,)))
-            .map(drop)
-            .map_err(named_error)
+            .map_err(named_error)?;
+        self.journal.check()
     }
 
     fn set_durable(&mut self, durable: bool) -> Result<()> {

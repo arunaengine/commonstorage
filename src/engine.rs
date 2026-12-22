@@ -32,6 +32,10 @@ pub(crate) trait Engine: Clone + Send + Sync + 'static {
     fn batch(&self) -> Result<Self::Batch>;
     fn transaction(&self) -> Result<Self::Transaction>;
     fn sync(&self, durability: Durability) -> Result<()>;
+    /// Whether the database has refused writes by itself, as far as it tells without a call.
+    fn is_refused(&self) -> bool {
+        false
+    }
     fn strengths(&self) -> Strengths;
     fn disk_bytes(&self) -> Result<u64>;
     fn journal_bytes(&self) -> Result<u64>;
