@@ -11,6 +11,7 @@ use crate::error::{Error, Result};
 use crate::fjall::{Fjall, read_row};
 use crate::keyspace::Keyspace;
 use crate::paged::{LateRow, PagedRows, PagedValue, Pair};
+use crate::write::KEY_BYTES;
 
 /// Reads that a snapshot and a write transaction have in common.
 pub trait Readable {
@@ -156,15 +157,15 @@ macro_rules! impl_readable {
                 keyspace: impl AsRef<$crate::keyspace::Keyspace>,
                 range: R,
             ) -> $crate::read::Rows {
-                let Some(bounds) = $crate::read::key_bounds(&range) else {
-                    return $crate::read::Rows::empty();
-                };
                 let handles = (self.inner(), keyspace.as_ref().owned_by(self.owner()));
                 let (inner, table) = match handles {
                     (Ok(inner), Ok(table)) => (inner, table),
                     (Err(error), _) | (_, Err(error)) => {
                         return $crate::read::Rows::failed(error);
                     }
+                };
+                let Some(bounds) = $crate::read::key_bounds(&range) else {
+                    return $crate::read::Rows::empty();
                 };
                 with_keyspace!(
                     $kind, inner, table,
@@ -180,8 +181,9 @@ pub(crate) use impl_readable;
 
 impl_readable!(Snapshot, AnySnapshot);
 
-/// The rows of a range, read as the caller asks for them. After an error the rest is not
-/// complete, so a caller stops there.
+/// The rows of a range, read as the caller asks for them. A failed read also comes as a [`Row`],
+/// whose key and value give the error, so counting rows does not check them. After an error the
+/// rest is not complete, and a caller stops there.
 pub struct Rows(RowSource);
 
 enum RowSource {
@@ -335,8 +337,19 @@ pub(crate) fn value_size(value: &[u8]) -> u32 {
 pub(crate) fn key_bounds<'a, K: AsRef<[u8]> + 'a>(
     range: &'a impl RangeBounds<K>,
 ) -> Option<KeyBounds<'a>> {
-    let start = range.start_bound().map(AsRef::as_ref);
-    let end = range.end_bound().map(AsRef::as_ref);
+    // No key is as long as a longer bound, so its first bytes part the same keys.
+    let start = match range.start_bound().map(AsRef::as_ref) {
+        Bound::Included(key) | Bound::Excluded(key) if key.len() > KEY_BYTES => {
+            Bound::Excluded(&key[..KEY_BYTES])
+        }
+        start => start,
+    };
+    let end = match range.end_bound().map(AsRef::as_ref) {
+        Bound::Included(key) | Bound::Excluded(key) if key.len() > KEY_BYTES => {
+            Bound::Included(&key[..KEY_BYTES])
+        }
+        end => end,
+    };
     let empty = match (start, end) {
         (Bound::Included(start), Bound::Included(end)) => start > end,
         (

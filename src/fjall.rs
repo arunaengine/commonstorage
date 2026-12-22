@@ -2,7 +2,7 @@
 //! The adapter for Fjall. No Fjall type leaves this module except the row types of `Rows`.
 
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
 use byteview::ByteView;
@@ -19,11 +19,17 @@ use crate::config::{
 use crate::engine::{Engine, KeyBounds, Reader, Table, Writer};
 use crate::error::{Error, ErrorKind, Result};
 use crate::read::{Rows, value_size};
+use crate::write::KEY_BYTES;
 
 /// Key that a checkpoint writes back unchanged, or removes while it is absent.
 const CHECKPOINT: &[u8] = b"\xffcheckpoint";
 /// The least size of the journals that Fjall accepts as a limit.
 const JOURNAL_BYTES: u64 = 64 << 20;
+/// The largest block that Fjall writes without a panic.
+const BLOCK_BYTES: u32 = 4 << 20;
+/// Fjall slows writes down at 20 tables in the first level and stops them at 30, so merging has
+/// to begin well before.
+const FIRST_TABLES: u8 = 16;
 /// Pause between two looks at a running flush.
 const FLUSH_POLL: Duration = Duration::from_millis(10);
 
@@ -72,20 +78,34 @@ impl Fjall {
             Compression::Never => builder = builder.journal_compression(CompressionType::None),
             Compression::Always => builder = builder.journal_compression(CompressionType::Lz4),
         }
-        Ok(Self(Arc::new(Open {
+        let database = Self(Arc::new(Open {
             database: builder.open().map_err(named_error)?,
             transactions: options.transactions,
             writing: Writing::default(),
-        })))
+        }));
+        // Fjall takes the number zero for none when it looks for the oldest open transaction, and
+        // then forgets commits that this transaction conflicts with.
+        database.raise_sequence(1)?;
+        Ok(database)
     }
 
     fn inner(&self) -> &Database {
         self.0.database.inner()
     }
 
+    /// The turn to change the database or its log.
+    fn order(&self) -> MutexGuard<'_, ()> {
+        (self.0.writing.order.lock()).unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn persist(&self, durability: Durability) -> Result<()> {
+        let mode = persist_mode(durability);
+        self.inner().persist(mode).map_err(named_error)
+    }
+
     /// Runs one commit at a time, as Fjall does, and keeps the state from before it at hand.
     fn commit_alone(&self, commit: impl FnOnce() -> Result<()>) -> Result<()> {
-        let _order = (self.0.writing.order.lock()).unwrap_or_else(PoisonError::into_inner);
+        let _order = self.order();
         let before = Some(self.inner().snapshot());
         *(self.0.writing.before.write()).unwrap_or_else(PoisonError::into_inner) = before;
         let _written = Written(&self.0.writing);
@@ -113,9 +133,16 @@ impl Engine for Fjall {
     type Batch = FjallBatch;
 
     fn open_keyspace(&self, name: &str, options: &KeyspaceOptions) -> Result<FjallTable> {
+        #[cfg(unix)]
+        let created = !self.inner().keyspace_exists(name);
         let rows = (self.inner())
             .keyspace(name, || create_options(options))
             .map_err(named_error)?;
+        // Fjall syncs the new folder but not its name, without which a restart skips its rows.
+        #[cfg(unix)]
+        if created && let Some(parent) = rows.path().parent() {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
         Ok(FjallTable {
             rows,
             database: self.clone(),
@@ -157,6 +184,8 @@ impl Engine for Fjall {
     }
 
     fn transaction(&self) -> Result<FjallTransaction> {
+        // It reads the current state, which new snapshots do not show before the turn ends.
+        let _order = self.order();
         Ok(FjallTransaction {
             inner: self.0.database.write_tx().map_err(named_error)?,
             database: self.clone(),
@@ -164,14 +193,15 @@ impl Engine for Fjall {
     }
 
     fn sync(&self, durability: Durability) -> Result<()> {
-        let persist = |mode| self.inner().persist(mode).map_err(named_error);
-        persist(persist_mode(durability))?;
-        match durability {
-            Durability::Buffer => Ok(()),
-            // Fjall looks for an earlier failure before it waits for its log, and a second sync
-            // of a failed file can succeed. This call finds the failure.
-            Durability::SyncData | Durability::SyncAll => persist(PersistMode::Buffer),
+        if durability == Durability::Buffer {
+            return self.persist(durability);
         }
+        // Fjall notes a failed sync after it has given its log free, and a second sync of a
+        // failed file can succeed. In turn, the second one finds the note.
+        let _order = self.order();
+        self.persist(durability)?;
+        // One of Fjall's own threads may have failed while this sync waited for the log.
+        self.persist(Durability::Buffer)
     }
 
     fn strengths(&self) -> Strengths {
@@ -224,17 +254,23 @@ impl Table for FjallTable {
 
     #[inline]
     fn get(&self, key: &[u8]) -> Result<Option<ByteView>> {
+        if key.len() > KEY_BYTES {
+            return Ok(None);
+        }
         let value = self.rows.get(key).map_err(named_error)?;
         Ok(value.map(Into::into))
     }
 
     #[inline]
     fn contains_key(&self, key: &[u8]) -> Result<bool> {
-        self.rows.contains_key(key).map_err(named_error)
+        Ok(key.len() <= KEY_BYTES && self.rows.contains_key(key).map_err(named_error)?)
     }
 
     #[inline]
     fn size_of(&self, key: &[u8]) -> Result<Option<u32>> {
+        if key.len() > KEY_BYTES {
+            return Ok(None);
+        }
         self.rows.size_of(key).map_err(named_error)
     }
 
@@ -249,15 +285,15 @@ impl Table for FjallTable {
         // In turn with the commits, since one that runs meanwhile shows the state before it to
         // new snapshots.
         self.database.commit_alone(|| {
-            self.database.sync(Durability::SyncAll)?;
+            self.database.persist(Durability::SyncAll)?;
             self.rows.clear().map_err(named_error)?;
-            self.rows.remove(CHECKPOINT).map_err(named_error)
+            // The rows are gone, so nothing that fails from here on may say otherwise. The next
+            // write reports a database that has failed meanwhile.
+            let _ = self.rows.remove(CHECKPOINT);
+            Ok(())
         })?;
-        // The rows are gone already. A journal file that cannot be removed yet is no failure.
-        match self.rows.rotate_memtable() {
-            Err(fjall::Error::Poisoned) => Err(named_error(fjall::Error::Poisoned)),
-            _ => Ok(()),
-        }
+        let _ = self.rows.rotate_memtable();
+        Ok(())
     }
 
     fn flush(&self) -> Result<()> {
@@ -278,18 +314,17 @@ impl Table for FjallTable {
     /// Flushes a write newer than every journal that holds the keyspace. A compaction can drop
     /// its newest rows, and Fjall keeps those journals until a table is that new again.
     fn release_journal(&self) -> Result<()> {
-        let mut transaction = (self.database.0.database).write_tx().map_err(named_error)?;
-        // The read turns a concurrent write of the key into a conflict, so no row changes.
-        let stored = fjall::Readable::get(&transaction, &self.rows, CHECKPOINT);
-        match stored.map_err(named_error)? {
-            Some(value) if self.database.0.transactions => {
-                transaction.insert(&self.rows, CHECKPOINT, value);
+        // In turn with the commits and clears, so that none changes the key in between.
+        self.database.commit_alone(|| {
+            let transaction = (self.database.0.database).write_tx();
+            let mut transaction = transaction.map_err(named_error)?;
+            match self.rows.get(CHECKPOINT).map_err(named_error)? {
+                Some(value) => transaction.insert(&self.rows, CHECKPOINT, value),
+                None => transaction.remove(&self.rows, CHECKPOINT),
             }
-            Some(_) => {}
-            None => transaction.remove(&self.rows, CHECKPOINT),
-        }
-        // After a conflict the other write is newer still, so the flush covers it as well.
-        transaction.commit().map_err(named_error)?.ok();
+            transaction.commit().map_err(named_error)?.ok();
+            Ok(())
+        })?;
         self.rows.rotate_memtable().map(drop).map_err(named_error)
     }
 
@@ -320,11 +355,14 @@ impl Reader<FjallTable> for fjall::Snapshot {
 
     #[inline]
     fn contains_key(&self, keyspace: &FjallTable, key: &[u8]) -> Result<bool> {
-        fjall::Readable::contains_key(self, &keyspace.rows, key).map_err(named_error)
+        read_presence(self, keyspace, key)
     }
 
     #[inline]
     fn size_of(&self, keyspace: &FjallTable, key: &[u8]) -> Result<Option<u32>> {
+        if key.len() > KEY_BYTES {
+            return Ok(None);
+        }
         fjall::Readable::size_of(self, &keyspace.rows, key).map_err(named_error)
     }
 
@@ -346,7 +384,7 @@ impl Reader<FjallTable> for FjallTransaction {
 
     #[inline]
     fn contains_key(&self, keyspace: &FjallTable, key: &[u8]) -> Result<bool> {
-        fjall::Readable::contains_key(&self.inner, &keyspace.rows, key).map_err(named_error)
+        read_presence(&self.inner, keyspace, key)
     }
 
     /// Reads the whole value, since Fjall notes a value as a read but not a size.
@@ -366,8 +404,20 @@ fn read_value(
     keyspace: &FjallTable,
     key: &[u8],
 ) -> Result<Option<ByteView>> {
+    // Fjall panics on a key that is longer than any it can hold.
+    if key.len() > KEY_BYTES {
+        return Ok(None);
+    }
     let value = reader.get(&keyspace.rows, key).map_err(named_error)?;
     Ok(value.map(Into::into))
+}
+
+#[inline]
+fn read_presence(reader: &impl fjall::Readable, keyspace: &FjallTable, key: &[u8]) -> Result<bool> {
+    Ok(key.len() <= KEY_BYTES
+        && reader
+            .contains_key(&keyspace.rows, key)
+            .map_err(named_error)?)
 }
 
 fn read_range(reader: &impl fjall::Readable, keyspace: &FjallTable, bounds: KeyBounds<'_>) -> Rows {
@@ -458,11 +508,12 @@ fn create_options(options: &KeyspaceOptions) -> KeyspaceCreateOptions {
         created = created.max_memtable_size(bytes);
     }
     if let Some(bytes) = options.block_bytes {
+        let bytes = bytes.clamp(1, BLOCK_BYTES);
         created = created.data_block_size_policy(BlockSizePolicy::all(bytes));
     }
     if let Some(shape) = options.levels {
         let strategy = Leveled::default()
-            .with_l0_threshold(shape.first_tables)
+            .with_l0_threshold(shape.first_tables.clamp(1, FIRST_TABLES))
             .with_table_target_size(shape.table_bytes)
             .with_level_ratio_policy(vec![shape.growth]);
         created = created.compaction_strategy(Arc::new(strategy));

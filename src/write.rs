@@ -13,7 +13,7 @@ use crate::keyspace::Keyspace;
 use crate::read::impl_readable;
 
 /// The longest key, in bytes.
-const KEY_BYTES: usize = 65_535;
+pub(crate) const KEY_BYTES: usize = 65_535;
 /// The longest value, in bytes. SQLite allows a thousand million for a whole row.
 const VALUE_BYTES: usize = 999_000_000;
 
