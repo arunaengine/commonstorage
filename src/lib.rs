@@ -2,20 +2,30 @@
 #![doc = include_str!("../README.md")]
 #![deny(unsafe_code)]
 
+#[cfg(feature = "tools")]
+pub mod backup;
 mod buffered;
 mod config;
 mod database;
 mod engine;
 mod error;
+#[cfg(feature = "tools")]
+pub mod export;
 #[cfg(feature = "fjall")]
 mod fjall;
 mod keyspace;
 mod memory;
+#[cfg(feature = "tools")]
+pub mod migrate;
 mod paged;
 mod read;
 #[cfg(feature = "sqlite")]
 mod sqlite;
+#[cfg(feature = "tools")]
+pub mod staging;
 mod sync;
+#[cfg(feature = "tools")]
+mod tree;
 mod write;
 
 pub use byteview::ByteView;

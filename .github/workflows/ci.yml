@@ -18,6 +18,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-features --all-targets -- -D warnings
       - run: cargo clippy --locked --no-default-features --lib -- -D warnings
+      - run: cargo clippy --locked --no-default-features --features tools --lib -- -D warnings
       - run: RUSTDOCFLAGS='-D warnings' cargo doc --locked --all-features --no-deps
 
   oldest:

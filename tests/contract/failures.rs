@@ -159,6 +159,25 @@ pub fn folder_is_shared(place: &Place) {
     assert_eq!(missing.unwrap_err().kind(), ErrorKind::Missing);
 }
 
+/// A database names every file it makes, while it is open and after it was closed.
+pub fn owns_all_files(place: &Place) {
+    let database = place.open();
+    let kind = database.kind();
+    let check = || {
+        for entry in std::fs::read_dir(place.folder()).unwrap() {
+            let name = entry.unwrap().file_name();
+            assert!(kind.owns_file(name.to_str().unwrap()), "{name:?}");
+        }
+    };
+    let table = rows(&database, "rows");
+    table.insert("key", vec![7_u8; 100_000]).unwrap();
+    table.flush().unwrap();
+    database.sync(Durability::SyncAll).unwrap();
+    check();
+    drop((table, database));
+    check();
+}
+
 /// Sizes and thread numbers are hints, however small.
 pub fn hints_never_fail(place: &Place) {
     let smallest = OpenOptions::new()

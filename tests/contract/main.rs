@@ -103,6 +103,7 @@ contract! {
         failures::missing_not_created,
         failures::read_only_refuses,
         failures::folder_is_shared,
+        failures::owns_all_files,
         failures::hints_never_fail,
         failures::damage_is_reported,
     ]

@@ -39,6 +39,25 @@ impl DatabaseKind {
         }
     }
 
+    /// Whether a file or folder of this name in its database folder belongs to the database. The
+    /// folder may hold others, which a program that moves it has to look after.
+    pub fn owns_file(self, name: &str) -> bool {
+        match self {
+            Self::Memory => false,
+            Self::Fjall => {
+                let log = name.strip_suffix(".jnl");
+                matches!(name, "version" | "lock" | "keyspaces")
+                    || log.is_some_and(|number| number.parse::<u64>().is_ok())
+            }
+            Self::Sqlite => {
+                // A new file has another name until it is complete.
+                let rest = name.strip_prefix(SQLITE_FILE);
+                let rest = rest.map(|rest| rest.strip_prefix(".new").unwrap_or(rest));
+                name == "lock" || matches!(rest, Some("" | "-wal" | "-shm" | "-journal"))
+            }
+        }
+    }
+
     /// The durable database `folder` holds, if any. It creates and opens nothing.
     pub fn detect(folder: impl AsRef<Path>) -> Result<Option<Self>> {
         let folder = folder.as_ref();
@@ -267,6 +286,27 @@ mod tests {
         for name in ["memory", "", "postgres"] {
             let refused = name.parse::<DatabaseKind>().unwrap_err().to_string();
             assert!(refused.contains("fjall or sqlite"), "{refused}");
+        }
+    }
+
+    #[test]
+    fn owned_files_named() {
+        let (fjall, sqlite) = (DatabaseKind::Fjall, DatabaseKind::Sqlite);
+        for (name, owners) in [
+            ("lock", [true, true]),
+            ("version", [true, false]),
+            ("keyspaces", [true, false]),
+            ("17.jnl", [true, false]),
+            ("notes.jnl", [false, false]),
+            ("database.sqlite", [false, true]),
+            ("database.sqlite-wal", [false, true]),
+            ("database.sqlite.new-journal", [false, true]),
+            ("database.sqlite.bak", [false, false]),
+            ("git", [false, false]),
+        ] {
+            let found = [fjall.owns_file(name), sqlite.owns_file(name)];
+            assert_eq!(found, owners, "{name}");
+            assert!(!DatabaseKind::Memory.owns_file(name));
         }
     }
 

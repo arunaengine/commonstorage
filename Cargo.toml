@@ -10,18 +10,29 @@ readme = "README.md"
 keywords = ["database", "key-value", "storage", "fjall", "embedded"]
 categories = ["database"]
 
+[package.metadata.docs.rs]
+all-features = true
+
 [features]
 default = []
 fjall = ["dep:fjall"]
 sqlite = ["dep:rusqlite", "dep:xxhash-rust"]
+# Backups, copies between databases that are compared row by row, and exports.
+tools = ["dep:blake3", "dep:rustix", "dep:tempfile", "dep:thiserror"]
 # Lets tests make the next commit or sync fail.
 test-hooks = []
 
 [dependencies]
+blake3 = { version = "1.8.9", optional = true }
 byteview = "0.10.2"
 fjall = { version = "3.1.13", optional = true }
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "cache", "wal"], optional = true }
+tempfile = { version = "3.27.0", optional = true }
+thiserror = { version = "2.0.21", optional = true }
 xxhash-rust = { version = "0.8.21", features = ["xxh3"], optional = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"], optional = true }
 
 [dev-dependencies]
 fjall = "3.1.13"
@@ -35,6 +46,10 @@ opt-level = 3
 name = "contract"
 path = "tests/contract/main.rs"
 required-features = ["test-hooks"]
+
+[[test]]
+name = "tools"
+required-features = ["tools"]
 
 [[bench]]
 name = "overhead"

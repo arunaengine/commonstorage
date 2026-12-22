@@ -12,6 +12,8 @@ a `Keyspace`, a `Snapshot`, a `WriteBatch` or a `WriteTransaction` and never lea
 `tests/contract` runs the same tests against every adapter. A new adapter is one module behind one feature, one arm
 in `src/engine.rs` and one line in that test suite.
 
+The feature `tools` adds backups, copies between databases and exports for other programs, see [Tools](#tools).
+
 # Contract
 
 The words below bind every adapter. A caller may rely on them and on nothing else.
@@ -29,7 +31,8 @@ The words below bind every adapter. A caller may rely on them and on nothing els
 ## Folder and lock
 
 - A durable database lives in one folder. Opening creates the folder and its parents. The folder may hold other files,
-  which the database neither reads nor changes nor counts in `disk_bytes`.
+  which the database neither reads nor changes nor counts in `disk_bytes`. `DatabaseKind::owns_file` tells its own files
+  from others.
 - One folder is open at most once, also within one process. A second open fails with `Locked`.
 - A folder with the files of two databases is refused with `Mismatch`.
 - A database opened with `read_only` refuses every change with `Invalid`. Opening it may still finish what a crash left,
@@ -124,3 +127,70 @@ The words below bind every adapter. A caller may rely on them and on nothing els
 `OpenOptions` and `KeyspaceOptions` carry sizes, access patterns and compression. A database may ignore each of them,
 and none ever changes a result. A stored keyspace keeps the options it was created with. `Database::strengths` says
 what a database is good at, so that a caller can choose a strategy without asking for its name.
+
+# Tools
+
+The feature `tools` adds the modules `backup`, `migrate`, `export` and `staging`. They use only the interface above, so
+they work with every adapter and from each to each.
+
+| Call | What it does |
+| --- | --- |
+| `backup::backup_database` | writes one snapshot of an open database to a stream |
+| `backup::restore_database` | restores a backup into a new folder, as any kind of database |
+| `backup::restore_rows` | restores a backup into an open database without rows |
+| `backup::BackupWriter`, `backup::BackupReader` | write and read a backup of several databases, or of a folder with its files |
+| `backup::consistent_snapshots` | opens snapshots of several databases that show one instant |
+| `backup::RowWriter` | writes many rows in batches of bounded size |
+| `migrate::migrate_database` | copies a closed database into a new folder, as any kind of database |
+| `migrate::copy_database`, `copy_rows`, `count_rows`, `check_rows` | its steps, for a program that moves several databases together |
+| `export::export_sqlite` | writes an open database as one SQLite file; needs the feature `sqlite` too |
+| `export::export_lines`, `write_lines` | write an open database as JSON Lines to a file or a stream |
+| `staging::Staging` | builds a folder beside its place and moves it there once it is complete |
+
+## What is locked
+
+- `migrate_database` opens its source with `read_only` and holds it until the end. A source in use fails with `Locked`,
+  and nobody can open it meanwhile. Its rows stay as they are. Other files in its folder are not copied.
+- `backup_database` and the exports take a `Database` that is open already. They read one snapshot and hold back no
+  writer. Until they end, the database keeps the old rows and logs that the snapshot needs, so a busy one grows.
+
+## What is kept and verified
+
+- Both ways keep every keyspace, also an empty one, and every row. A copy also keeps the sequence: that of the target is
+  not below that of the source. A backup holds no sequence, so a restored database counts from its own start.
+- Neither keeps the options of a keyspace. `copy_database` and `migrate_database` let the caller create keyspaces with
+  options first, and `restore_rows` takes a database that has them.
+- A backup ends with the number of its keyspaces and rows and a BLAKE3 checksum over all names, keys and values. A backup
+  that was cut, changed or extended is refused. Only the time in its header is not covered. A restore does not read the
+  written rows again.
+- A copy is closed, opened again and read in full. The number of rows and the hash of each keyspace must be those of the
+  source, or it fails with `Damaged`.
+- Version 1 of the backup format does not change, so old backups stay readable.
+- `BackupReader::tree` puts files only below the folder it is given. It refuses absolute paths, `..`, on Windows also
+  names of drives and streams, and a file that exists. `BackupWriter::tree` refuses links.
+
+## What an export holds
+
+- The stored bytes of every key and value. This crate does not know what they mean, so numbers and records of a program
+  stay in its own encoding. `keyspaces` limits an export to the names a caller chooses.
+- `export_sqlite` gives one file without others beside it. It has a table for each keyspace with the columns `key`,
+  `value` and `checksum`, and the table `keyspaces` with the name that belongs to each table. Any SQLite program opens
+  it. Its rows were compared like those of a copy.
+- That file is a complete database: put it into an empty folder as `database.sqlite`, and open the folder or give it to
+  `migrate_database`. It keeps empty keyspaces and the sequence. Rows that another program changes in it have no valid
+  checksum any more.
+- `export_lines` and `write_lines` give one JSON object per line. `{"keyspace":"name"}` begins a keyspace. A row has
+  `keyspace`, `key` and `value` in lowercase hex, and `key_text` or `value_text` when the bytes are UTF-8 without control
+  characters. There is no way back from lines.
+- An export holds every secret that the rows hold. On Unix the file is readable for its owner only. On Windows it has the
+  rights of its folder.
+
+## What an error or a crash leaves behind
+
+- Restores, moves and exports to a path need a target that does not exist in a folder that does. They build it in a folder
+  `.unfinished-*` beside the target, which only its owner may enter, and sync it. Only then it gets the name of the
+  target, and never replaces anything. An error removes the unfinished folder.
+- After a crash the unfinished folder stays and the target does not exist. Delete that folder and start again.
+- If only the sync after the renaming fails, the call reports it although the target is there and complete.
+- `restore_rows`, `copy_rows` and `copy_database` write where the caller tells them. After an error the rows there are of
+  no use.
