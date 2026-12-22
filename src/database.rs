@@ -454,8 +454,10 @@ fn create_folder(folder: &Path) -> Result<()> {
     #[cfg(unix)]
     let above = {
         let parent = parent.unwrap_or(Path::new("."));
-        // Another file system is mounted here, and its folder needs no name in the one above.
-        if found && folder.symlink_metadata()?.dev() != parent.metadata()?.dev() {
+        // Another file system is mounted here, and its folder needs no name in the one above. With
+        // a slash at the end the folder behind a link would be asked.
+        let name = folder.components().as_path();
+        if found && name.symlink_metadata()?.dev() != parent.metadata()?.dev() {
             return Ok(());
         }
         match std::fs::File::open(parent) {
