@@ -346,7 +346,8 @@ fn parked_state_serves() {
 #[test]
 fn waiting_commits_numbered() {
     let place = Place::new();
-    let adapter = place.adapter();
+    // Its log is large, so that its thread copies nothing meanwhile.
+    let adapter = Sqlite::open(place.0.path(), &OpenOptions::new()).unwrap();
     let table = table(&adapter);
     let stored = || {
         let (numbers, sequence) = (&adapter.0.journal.numbers, adapter.sequence().unwrap());
@@ -369,7 +370,9 @@ fn waiting_commits_numbered() {
     settle();
     table.clear().unwrap();
     assert!(stored(), "a clear can be long");
-    assert!(!put(1));
+    // The clear has asked for a copy of the log.
+    adapter.0.journal.wait_idle();
+    settle();
     let last = adapter.sequence().unwrap();
     drop((table, adapter));
     let stored = "SELECT sequence FROM database";

@@ -281,7 +281,6 @@ fn unfinished() -> Error {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     use super::{CommitGroup, GROUP_BYTES, GROUP_MEMBERS, Member};
@@ -332,34 +331,46 @@ mod tests {
         assert_eq!(commits(callers.to_vec()), [vec![1, 3], vec![0, 2]]);
     }
 
-    /// Two callers that hand the lead to each other let a third one in between.
+    /// Whoever has waited longest gets the lead, whatever it is wanted for.
     #[test]
     fn oldest_caller_leads() {
-        let (group, done) = (CommitGroup::<()>::default(), AtomicBool::new(false));
-        let turns = std::thread::scope(|scope| {
-            let busy = [(); 2].map(|()| {
-                scope.spawn(|| {
-                    let turns = (0..200_000).take_while(|_| {
-                        drop(group.lead());
-                        !done.load(Ordering::Acquire)
+        // Nothing for a caller that wants to be alone, else whether its commit is durable.
+        let kinds = [None, Some(false), Some(true)];
+        for (first, second) in [(0, 1), (1, 0), (0, 2), (2, 0), (0, 0)] {
+            let (group, turns) = (CommitGroup::default(), Mutex::new(Vec::new()));
+            std::thread::scope(|scope| {
+                let lead = group.lead();
+                for (number, kind) in [kinds[first], kinds[second]].into_iter().enumerate() {
+                    let (group, turns) = (&group, &turns);
+                    scope.spawn(move || match kind {
+                        None => {
+                            let _lead = group.lead();
+                            turns.lock().unwrap().push(number);
+                        }
+                        Some(durable) => {
+                            let apply = |members: Vec<usize>| {
+                                turns.lock().unwrap().extend(&members);
+                                vec![Ok(()); members.len()]
+                            };
+                            group.wait(Member::new(number, durable, 1), apply).unwrap();
+                        }
                     });
-                    turns.count()
-                })
-            });
-            for durable in [false, true] {
-                for _ in 0..50 {
-                    let member = Member::new((), durable, 1);
-                    group
-                        .wait(member, |members| vec![Ok(()); members.len()])
-                        .unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(60);
+                    while group.lock().places.len() <= number {
+                        assert!(Instant::now() < deadline, "caller {number} never waited");
+                        std::thread::yield_now();
+                    }
                 }
-            }
-            done.store(true, Ordering::Release);
-            busy.map(|busy| busy.join().unwrap())
-        });
-        assert!(
-            turns.iter().any(|turns| *turns < 200_000),
-            "nobody else got the lead"
-        );
+                drop(lead);
+            });
+            let turns = turns.into_inner().unwrap();
+            assert_eq!(
+                turns,
+                [0, 1],
+                "{:?} before {:?}",
+                kinds[first],
+                kinds[second]
+            );
+        }
     }
 }
