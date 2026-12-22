@@ -51,6 +51,17 @@ pub(crate) struct Shared {
 pub enum Failure {
     BeforeChange,
     AfterChange,
+    /// The thread that runs the change panics before it.
+    Panic,
+}
+
+/// Refuses all later changes when it drops, also by a panic within a change.
+struct Unknown<'a>(&'a AtomicBool);
+
+impl Drop for Unknown<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 impl Database {
@@ -294,11 +305,13 @@ impl Shared {
     /// so does a database that refuses writes by itself.
     pub(crate) fn apply(&self, change: impl FnOnce() -> Result<()>) -> Result<()> {
         self.check_refused()?;
-        self.with_failure(change).inspect_err(|error| {
-            if !error.is_unapplied() || error.kind() == ErrorKind::Refused {
-                self.refused.store(true, Ordering::Release);
-            }
-        })
+        let unknown = Unknown(&self.refused);
+        let result = self.with_failure(change);
+        match &result {
+            Err(error) if !error.is_unapplied() || error.kind() == ErrorKind::Refused => {}
+            _ => std::mem::forget(unknown),
+        }
+        result
     }
 
     /// Runs upkeep that changes no row, so that its failure leaves writes possible. Only the
@@ -370,6 +383,7 @@ impl Shared {
             None => change(),
             Some((Failure::BeforeChange, error)) => Err(error),
             Some((Failure::AfterChange, error)) => change().and(Err(error)),
+            Some((Failure::Panic, error)) => panic!("{error}"),
         }
     }
 
