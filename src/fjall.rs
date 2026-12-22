@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering, fence};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -60,10 +60,11 @@ struct Open {
 /// Which state new snapshots show. Upkeep can publish a number above that of a commit that is
 /// being written, and a snapshot with such a number would gain its rows later.
 struct States {
-    /// The running commit gets this number or a higher one. The highest of all while none runs.
-    least: AtomicU64,
+    /// The state before the change that runs now. The highest number of all while none runs.
+    before: AtomicU64,
     /// Keeps the rows of its own state and of all later ones from being merged away, so that one
-    /// serves many snapshots. It is never newer than a state that a reader can still ask for.
+    /// serves many snapshots. Only a caller with the lead renews it, so it is never newer than a
+    /// state that a reader can still ask for.
     pin: RwLock<Arc<fjall::Snapshot>>,
     /// Bytes that were written since the pin was renewed.
     pinned: AtomicU64,
@@ -74,7 +75,7 @@ struct Written<'a>(&'a States);
 
 impl Drop for Written<'_> {
     fn drop(&mut self) {
-        self.0.least.store(u64::MAX, Ordering::Release);
+        self.0.before.store(u64::MAX, Ordering::Release);
     }
 }
 
@@ -97,7 +98,7 @@ impl Fjall {
         }
         let database = builder.open().map_err(named_error)?;
         let states = States {
-            least: AtomicU64::new(u64::MAX),
+            before: AtomicU64::new(u64::MAX),
             pin: RwLock::new(Arc::new(database.snapshot())),
             pinned: AtomicU64::new(0),
         };
@@ -137,28 +138,26 @@ impl Fjall {
     }
 
     /// Runs a change for the caller that has the lead and hides it from new snapshots until it is
-    /// done. `change` gets the least number that it can have.
+    /// done. `change` gets the least number that it can have, which no state without it exceeds.
     fn change<T>(&self, change: impl FnOnce(u64) -> Result<T>) -> Result<T> {
-        let least = self.inner().seqno();
-        // Whoever sees a number above the one of the change also sees this store, since the
-        // change takes its number from the same counter afterwards.
-        self.0.states.least.store(least, Ordering::Release);
+        let before = self.inner().visible_seqno();
+        self.0.states.before.store(before, Ordering::Release);
         let _written = Written(&self.0.states);
-        change(least)
+        // Upkeep takes numbers from the same counter at any time. A reader that has not seen the
+        // store has read its number before this fence, so the counter is not below it.
+        fence(Ordering::SeqCst);
+        change(self.inner().seqno())
     }
 
     fn pin(&self) -> Arc<fjall::Snapshot> {
         Arc::clone(&(self.0.states.pin.read()).unwrap_or_else(PoisonError::into_inner))
     }
 
-    /// Lets compactions drop the rows that only states before the present one hold.
+    /// Lets compactions drop the rows that only states before the present one hold. The caller
+    /// has the lead, and no change runs.
     fn renew_pin(&self) {
         let states = &self.0.states;
         let pin = Arc::new(self.inner().snapshot());
-        // A reader beside a running commit still asks for the state before it.
-        if pin.seqno() > states.least.load(Ordering::Acquire) {
-            return;
-        }
         states.pinned.store(0, Ordering::Relaxed);
         let mut current = states.pin.write().unwrap_or_else(PoisonError::into_inner);
         // Closing the old one can take a while.
@@ -209,9 +208,10 @@ impl Engine for Fjall {
 
     fn sequence(&self) -> Result<u64> {
         let visible = self.inner().visible_seqno();
-        // Every commit below the least number is finished. If none runs now, all are that had
-        // taken a number before the visible one was read.
-        Ok(visible.min(self.0.states.least.load(Ordering::Acquire)))
+        // Pairs with the one of a change. A change with a number below the visible one took it
+        // after its store, which is seen here then unless the change is finished.
+        fence(Ordering::SeqCst);
+        Ok(visible.min(self.0.states.before.load(Ordering::Acquire)))
     }
 
     fn raise_sequence(&self, least: u64) -> Result<()> {
@@ -419,7 +419,9 @@ impl Table for FjallTable {
     }
 
     fn flush(&self) -> Result<()> {
+        let lead = self.database.0.log.lead();
         self.database.renew_pin();
+        drop(lead);
         self.rows.rotate_memtable().map_err(named_error)?;
         while self.rows.sealed_memtable_count() > 0 {
             // Fails once a background flush failed, after which the count never falls.
@@ -660,19 +662,43 @@ mod tests {
         }
         let third = fjall.pin();
         assert!(third.seqno() > second.seqno());
-        let running = fjall.change_alone(|| {
-            let before = fjall.snapshot()?;
-            // Stands for a flush that ends now and publishes a number above the running commit.
-            let supervisor = &fjall.inner().supervisor;
-            supervisor.snapshot_tracker.set(supervisor.seqno.next() + 1);
-            fjall.renew_pin();
-            assert!(Arc::ptr_eq(&third, &fjall.pin()));
-            assert_eq!(fjall.sequence()?, before.sequence);
-            Ok(fjall.snapshot()?.sequence)
-        });
-        assert!(running.unwrap() < fjall.sequence().unwrap());
-        fjall.renew_pin();
+        table.flush().unwrap();
         assert!(fjall.pin().seqno() > third.seqno());
+    }
+
+    /// Upkeep can publish a number above a commit that is being written, also before that takes
+    /// its own number. No snapshot shows the commit until it is finished.
+    #[test]
+    fn upkeep_shows_nothing() {
+        let folder = tempfile::tempdir().unwrap();
+        let (database, table) = open(folder.path());
+        let fjall: &Fjall = &adapter(&database, &table).database;
+        table.insert("key", "old").unwrap();
+        let before = fjall.sequence().unwrap();
+        let supervisor = &fjall.inner().supervisor;
+        // Stands for a flush that ends now.
+        let publish = || supervisor.snapshot_tracker.set(supervisor.seqno.next() + 1);
+        let _lead = fjall.0.log.lead();
+        let least = fjall.change(|least| {
+            publish();
+            let snapshot = database.snapshot();
+            assert_eq!(snapshot.sequence(), before);
+            assert_eq!(fjall.sequence()?, before);
+            adapter(&database, &table)
+                .rows
+                .insert("key", "new")
+                .unwrap();
+            publish();
+            for snapshot in [&snapshot, &database.snapshot()] {
+                assert_eq!(snapshot.sequence(), before);
+                assert_eq!(snapshot.get(&table, "key")?, Some("old".into()));
+            }
+            Ok(least)
+        });
+        assert!(least.unwrap() >= before);
+        let after = database.snapshot();
+        assert_eq!(after.get(&table, "key").unwrap(), Some("new".into()));
+        assert!(after.sequence() > before);
     }
 
     /// Removed rows leave the disk with a compaction, whatever the pin has kept until then.
