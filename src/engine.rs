@@ -5,7 +5,7 @@ use std::ops::Bound;
 
 use byteview::ByteView;
 
-use crate::buffered::KeyspaceId;
+use crate::changes::KeyspaceId;
 use crate::config::{Durability, KeyspaceOptions, Strengths};
 use crate::database::Shared;
 use crate::error::Result;

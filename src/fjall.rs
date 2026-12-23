@@ -15,7 +15,8 @@ use fjall::{
     PersistMode,
 };
 
-use crate::buffered::{Applier, Batch, Buffered, CommitLog, KeyspaceId, Writes};
+use crate::buffered::{Applier, Batch, Buffered, CommitLog};
+use crate::changes::{KeyspaceId, Write, Writes};
 use crate::config::{
     AccessPattern, Compression, Durability, KeyspaceOptions, OpenOptions, Strengths,
 };
@@ -234,8 +235,7 @@ impl Fjall {
         for writes in commits {
             for row in &mut writes.rows {
                 let keyspace = writes.tables[row.table].id();
-                let (key, value) = (row.key.clone(), row.value.take());
-                self.0.written.note(keyspace, key, value, sequence);
+                self.0.written.note(keyspace, row, sequence);
             }
         }
     }
@@ -416,6 +416,13 @@ impl Applier for Fjall {
         &self.0.log
     }
 
+    /// Without transactions the rows have to appear in the order they were written.
+    fn arrange(&self, writes: &mut Writes<FjallTable>) {
+        if self.0.transactions {
+            writes.sort();
+        }
+    }
+
     fn has_room(&self, writes: &Writes<FjallTable>) -> bool {
         let full = |table: &FjallTable| table.has_room().is_ok_and(|has_room| !has_room);
         !writes.tables.iter().any(full)
@@ -433,8 +440,7 @@ impl Applier for Fjall {
         }
         let mut written = HashSet::new();
         let fresh = commits.iter().take_while(|writes| {
-            let key =
-                |row: &'_ crate::buffered::Write| (writes.tables[row.table].id(), row.key.clone());
+            let key = |row: &Write| (writes.tables[row.table].id(), row.key.clone());
             let keys: HashSet<_> = writes.rows.iter().map(key).collect();
             let fresh = written.is_disjoint(&keys);
             written.extend(keys);
@@ -891,6 +897,7 @@ mod tests {
     use std::time::Duration;
 
     use crate::buffered::Applier;
+    use crate::changes::{Write, key_hash};
     use crate::engine::{AnyKeyspace, Engine, Writer};
     use crate::fjall::{
         CompressionPolicy, FLUSH_POLL, Fjall, FjallTable, KeyspaceCreateOptions, Leveled, PAUSE,
@@ -992,8 +999,13 @@ mod tests {
             assert_eq!(fjall.sequence()?, before);
             let rows = &adapter(&database, &table).raw();
             rows.insert("key", "new").unwrap();
-            let (key, value) = ("key".into(), Some("new".into()));
-            fjall.0.written.note(rows.id(), key, value, least + 1);
+            let mut row = Write {
+                table: 0,
+                key: "key".into(),
+                value: Some("new".into()),
+                hash: key_hash(rows.id(), b"key"),
+            };
+            fjall.0.written.note(rows.id(), &mut row, least + 1);
             end_flush(fjall);
             for snapshot in [&snapshot, &database.snapshot()] {
                 assert_eq!(snapshot.sequence(), before);

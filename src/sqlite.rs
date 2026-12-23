@@ -19,7 +19,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::thread::JoinHandle;
 
-use crate::buffered::{Applier, Batch, Buffered, CommitLog, Writes};
+use crate::buffered::{Applier, Batch, Buffered, CommitLog};
+use crate::changes::Writes;
 use crate::config::{Durability, KeyspaceOptions, OpenOptions, Strengths};
 use crate::engine::Engine;
 use crate::error::{Error, ErrorKind, Result};
@@ -253,14 +254,6 @@ impl Engine for Sqlite {
 impl Applier for Sqlite {
     fn log(&self) -> &Arc<CommitLog<SqliteTable>> {
         &self.0.commits
-    }
-
-    /// Neighbours in a table are written together. The last write to a key stays the last.
-    fn arrange(writes: &mut Writes<SqliteTable>) {
-        writes.rows.sort_by(|one, other| {
-            let order = one.table.cmp(&other.table);
-            order.then_with(|| one.key.cmp(&other.key))
-        });
     }
 
     fn apply(&self, commits: &mut [Writes<SqliteTable>], durability: Durability) -> Result<u64> {

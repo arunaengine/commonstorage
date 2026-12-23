@@ -10,7 +10,7 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Row, Statement};
 use xxhash_rust::xxh3::{Xxh3Default, xxh3_64};
 
-use crate::buffered::{KeyspaceId, Write};
+use crate::changes::{KeyspaceId, Write};
 use crate::engine::{KeyBounds, Reader, Table};
 use crate::error::{Error, ErrorKind, Result};
 use crate::paged::{Page, PageSource, PagedRows, PagedValue, Pair};

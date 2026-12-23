@@ -8,7 +8,8 @@ use std::sync::{self, Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use byteview::ByteView;
 
-use crate::buffered::{Applier, Batch, Buffered, CommitLog, KeyspaceId, Writes};
+use crate::buffered::{Applier, Batch, Buffered, CommitLog};
+use crate::changes::{KeyspaceId, Writes};
 use crate::config::{Durability, KeyspaceOptions, Strengths};
 use crate::engine::{Engine, KeyBounds, Reader, Table};
 use crate::error::{Error, Result};
