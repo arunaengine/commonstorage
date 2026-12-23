@@ -36,6 +36,7 @@ The words below bind every adapter. A caller may rely on them and on nothing els
 - One folder is open at most once, also within one process. A second open fails with `Locked`.
 - A folder stays open until the last `Database`, `Keyspace`, batch, transaction and range of it is dropped. A `Snapshot`
   may keep it open too.
+- `Database::close` ends that early, see [Closing](#closing).
 - A folder with the files of two databases is refused with `Mismatch`.
 - In the folder of a Fjall database every name must be UTF-8, and every name that ends in `.jnl` belongs to Fjall.
 - A database opened with `read_only` refuses every change with `Invalid`. It is never created: a folder without a
@@ -128,6 +129,22 @@ their order and answers each of them, as if each had committed alone after the a
 - A `Buffer` commit may already be on disk when it returns, or at any time later. Files that its rows refer to must be
   synced before it.
 
+## Closing
+
+`Database::close` ends a database for all its handles, whoever still has one, and frees its folder. When it returns, the
+folder can be opened again, also in this process and while old clones, keyspaces, snapshots, transactions and ranges are
+alive. They do no harm to the new database.
+
+- It waits for a commit that runs, which ends with its own outcome, and for the turn of those that came before it. A
+  commit that comes later or still waits then fails with `Closed` and has changed nothing.
+- Then it syncs all commits, stops the threads of the database and closes its files.
+- A read of a single row or of many keys that runs meanwhile is finished, and so is upkeep, which can take a while. A
+  range gives the rows that it has read already and then the error `Closed` once. Values that were given out stay valid.
+- Every later call fails with `Closed`, and `is_refused` is true. Calls that cannot fail give zero or what they knew.
+- Another close waits for the first and returns the same. An error tells that the last commits with `Buffer` may not
+  survive a power loss, or that the database has refused writes before. The folder is free all the same.
+- It must not be called within the closure of `commit_joined`, where it would wait for its own commit.
+
 ## Errors
 
 | Kind | Meaning | A commit with this error |
@@ -137,6 +154,7 @@ their order and answers each of them, as if each had committed alone after the a
 | `Refused` | an earlier commit, sync or background work failed | changed nothing |
 | `Missing` | the database or keyspace does not exist | changed nothing |
 | `Invalid` | the call breaks this contract | changed nothing |
+| `Closed` | the database was closed with `Database::close` | changed nothing |
 | `Damaged` | stored bytes failed a check | unknown |
 | `OutOfSpace` | the disk is full | unknown |
 | `Io` | any other input or output failure | unknown |

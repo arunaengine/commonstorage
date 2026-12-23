@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{self, Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use byteview::ByteView;
@@ -24,6 +25,7 @@ struct State {
     log: Arc<CommitLog<MemoryTable>>,
     /// How many open snapshots read each sequence.
     snapshots: Mutex<BTreeMap<u64, usize>>,
+    closed: AtomicBool,
 }
 
 #[derive(Default)]
@@ -172,6 +174,12 @@ impl Engine for Memory {
     }
 
     fn sync(&self, _durability: Durability) -> Result<()> {
+        Ok(())
+    }
+
+    /// The rows stay until the last handle ends, but no range reads on.
+    fn close(&self) -> Result<()> {
+        self.0.closed.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -324,6 +332,9 @@ struct TableRows(MemorySnapshot, KeyspaceId);
 impl PageSource for TableRows {
     fn page(&self, bounds: KeyBounds<'_>, reverse: bool, limit: usize) -> Result<Page> {
         let Self(snapshot, id) = self;
+        if snapshot.0.database.0.closed.load(Ordering::Acquire) {
+            return Err(Error::closed());
+        }
         let rows = snapshot.0.database.0.read();
         let Some(table) = rows.tables.get(id) else {
             return Err(Error::deleted(&id.to_string()));

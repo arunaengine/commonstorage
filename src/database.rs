@@ -4,8 +4,8 @@
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use crate::config::{DatabaseKind, Durability, KeyspaceOptions, OpenOptions, Strengths};
 use crate::engine::{
@@ -39,6 +39,10 @@ pub(crate) struct Shared {
     transactions: bool,
     /// Latched by the first commit or sync with an unknown outcome.
     refused: AtomicBool,
+    /// Set once no commit runs any more, and before anything is closed.
+    closed: AtomicBool,
+    /// What the first close returned.
+    ending: OnceLock<Result<()>>,
     data_syncs: SyncGate,
     full_syncs: SyncGate,
     /// Durable commits and syncs that ran.
@@ -130,6 +134,8 @@ impl Database {
             read_only: options.read_only,
             transactions: options.transactions,
             refused: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            ending: OnceLock::new(),
             data_syncs: SyncGate::default(),
             full_syncs: SyncGate::default(),
             sync_count: AtomicU64::new(0),
@@ -162,6 +168,7 @@ impl Database {
             let message = "a keyspace name has 1 to 255 bytes";
             return Err(Error::new(ErrorKind::Invalid, message));
         }
+        self.0.check_open()?;
         if (self.0.read_only || self.is_refused()) && !self.keyspace_exists(name)? {
             self.0.check_refused()?;
         }
@@ -181,11 +188,13 @@ impl Database {
     }
 
     pub fn keyspace_exists(&self, name: &str) -> Result<bool> {
+        self.0.check_open()?;
         each_engine!(AnyEngine, &self.0.engine, engine => engine.has_keyspace(name))
     }
 
     /// The names of all keyspaces in byte order.
     pub fn keyspace_names(&self) -> Result<Vec<String>> {
+        self.0.check_open()?;
         let mut names = each_engine!(AnyEngine, &self.0.engine, engine => engine.keyspace_names())?;
         names.sort_unstable();
         Ok(names)
@@ -263,6 +272,13 @@ impl Database {
         self.0.sync(durability)
     }
 
+    /// Ends the database for all its handles and frees its folder, whoever still has one. A running
+    /// commit or read is finished before, and what was committed is synced. Later calls and those
+    /// that wait fail with [`ErrorKind::Closed`]. Another close returns the same as the first.
+    pub fn close(&self) -> Result<()> {
+        self.0.close()
+    }
+
     /// How often this database made commits durable since it was opened, for tests and reports.
     pub fn sync_count(&self) -> u64 {
         self.0.sync_count.load(Ordering::Relaxed)
@@ -276,11 +292,13 @@ impl Database {
     /// Bytes of the files with rows and of the write log, about what the database takes on disk.
     /// Files that only an open snapshot still needs may be missing.
     pub fn disk_bytes(&self) -> Result<u64> {
+        self.0.check_open()?;
         each_engine!(AnyEngine, &self.0.engine, engine => engine.disk_bytes())
     }
 
     /// Bytes of the write log.
     pub fn journal_bytes(&self) -> Result<u64> {
+        self.0.check_open()?;
         each_engine!(AnyEngine, &self.0.engine, engine => engine.journal_bytes())
     }
 
@@ -401,7 +419,33 @@ impl Shared {
         Ok(sequence)
     }
 
+    fn close(&self) -> Result<()> {
+        let end = || {
+            each_engine!(AnyEngine, &self.engine, engine => {
+                // A running commit needs the database until its end. Those that wait behind this
+                // caller find the note.
+                let _lead = crate::buffered::Applier::log(engine).lead();
+                self.closed.store(true, Ordering::SeqCst);
+                let refused = self.refused.load(Ordering::Acquire);
+                let ended = engine.close();
+                // A sync proves nothing after a change with an unknown outcome.
+                if refused { Err(Error::refused()) } else { ended }
+            })
+        };
+        self.ending.get_or_init(end).clone()
+    }
+
+    /// Fails once the database is being closed.
+    #[inline]
+    pub(crate) fn check_open(&self) -> Result<()> {
+        match self.closed.load(Ordering::Acquire) {
+            true => Err(Error::closed()),
+            false => Ok(()),
+        }
+    }
+
     pub(crate) fn check_refused(&self) -> Result<()> {
+        self.check_open()?;
         if self.read_only {
             return Err(Error::read_only());
         }
@@ -413,6 +457,7 @@ impl Shared {
 
     fn is_refused(&self) -> bool {
         self.refused.load(Ordering::Acquire)
+            || self.closed.load(Ordering::Acquire)
             || each_engine!(AnyEngine, &self.engine, engine => engine.is_refused())
     }
 
@@ -434,13 +479,13 @@ impl Shared {
     }
 
     pub(crate) fn snapshot(&self) -> Snapshot {
-        let inner = map_engine!(
-            AnyEngine => AnySnapshot, &self.engine, engine => engine.snapshot()
-        );
-        Snapshot::new(self.id, inner)
+        let open =
+            || map_engine!(AnyEngine => AnySnapshot, &self.engine, engine => engine.snapshot());
+        Snapshot::new(self.id, self.check_open().and_then(|()| open()))
     }
 
     pub(crate) fn begin(self: &Arc<Self>) -> Result<WriteTransaction> {
+        self.check_open()?;
         if !self.transactions {
             let message = "the database was opened without transactions";
             return Err(Error::new(ErrorKind::Invalid, message));
@@ -455,11 +500,13 @@ impl Shared {
     }
 
     pub(crate) fn batch(self: &Arc<Self>) -> WriteBatch {
-        let writes = map_engine!(AnyEngine => AnyBatch, &self.engine, engine => engine.batch());
+        let open = || map_engine!(AnyEngine => AnyBatch, &self.engine, engine => engine.batch());
+        let writes = self.check_open().and_then(|()| open());
         WriteBatch::new(Arc::clone(self), self.note_refusal(writes))
     }
 
     fn sequence(&self) -> Result<u64> {
+        self.check_open()?;
         each_engine!(AnyEngine, &self.engine, engine => engine.sequence())
     }
 

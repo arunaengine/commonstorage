@@ -36,9 +36,16 @@ impl Keyspace {
     #[inline]
     pub(crate) fn owned_by(&self, owner: u64) -> Result<&AnyKeyspace> {
         match self.0.owner == owner {
-            true => Ok(&self.0.table),
+            true => self.table(),
             false => Err(Error::foreign()),
         }
+    }
+
+    /// The adapter's keyspace while the database is open.
+    #[inline]
+    fn table(&self) -> Result<&AnyKeyspace> {
+        self.0.database.check_open()?;
+        Ok(&self.0.table)
     }
 
     pub fn name(&self) -> &str {
@@ -48,7 +55,7 @@ impl Keyspace {
     /// The latest value of `key`. Rows that must fit together are read from one snapshot.
     #[inline]
     pub fn get<K: AsRef<[u8]>>(&self, key: K) -> Result<Option<ByteView>> {
-        each_engine!(AnyKeyspace, &self.0.table, table => table.get(key.as_ref()))
+        each_engine!(AnyKeyspace, self.table()?, table => table.get(key.as_ref()))
     }
 
     /// The latest values of `keys` in their order, all from one state.
@@ -58,20 +65,23 @@ impl Keyspace {
 
     #[inline]
     pub fn contains_key<K: AsRef<[u8]>>(&self, key: K) -> Result<bool> {
-        each_engine!(AnyKeyspace, &self.0.table, table => table.contains_key(key.as_ref()))
+        each_engine!(AnyKeyspace, self.table()?, table => table.contains_key(key.as_ref()))
     }
 
     /// The length of the latest value of `key` in bytes.
     #[inline]
     pub fn size_of<K: AsRef<[u8]>>(&self, key: K) -> Result<Option<u32>> {
-        each_engine!(AnyKeyspace, &self.0.table, table => table.size_of(key.as_ref()))
+        each_engine!(AnyKeyspace, self.table()?, table => table.size_of(key.as_ref()))
     }
 
     /// The rows of `range`: at least the commits visible now, and maybe rows of later ones.
     pub fn range<K: AsRef<[u8]>, R: RangeBounds<K>>(&self, range: R) -> Rows {
-        match key_bounds(&range) {
-            Some(bounds) => each_engine!(AnyKeyspace, &self.0.table, table => table.range(bounds)),
-            None => Rows::empty(),
+        match (self.table(), key_bounds(&range)) {
+            (Ok(table), Some(bounds)) => {
+                each_engine!(AnyKeyspace, table, table => table.range(bounds))
+            }
+            (Ok(_), None) => Rows::empty(),
+            (Err(error), _) => Rows::failed(error),
         }
     }
 

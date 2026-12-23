@@ -93,6 +93,7 @@ impl WriteBatch {
 
     /// Applies all writes. An empty batch succeeds without a sync.
     pub fn commit(self) -> Result<()> {
+        self.database.check_open()?;
         let writes = self.writes?;
         if self.len == 0 {
             return Ok(());
@@ -185,6 +186,7 @@ impl WriteTransaction {
 
     /// Applies all writes, or fails with [`crate::ErrorKind::Conflict`] and changes nothing.
     pub fn commit(self) -> Result<()> {
+        self.database.check_open()?;
         if let Some(error) = self.invalid {
             return Err(error);
         }
