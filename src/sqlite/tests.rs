@@ -1294,6 +1294,37 @@ fn failed_close_told() {
     assert_eq!(stored, Some(100_000));
 }
 
+/// A close tells of a sync that fails after its own, also of one that still runs beside it.
+#[test]
+fn late_failure_told() {
+    let broken = || std::io::Error::other("injected by the test").into();
+    let (before, beside) = (Place::new(), Place::new());
+    let adapter = before.adapter();
+    adapter.0.journal.fail(broken());
+    assert_eq!(adapter.0.close().unwrap_err().kind(), ErrorKind::Refused);
+
+    let adapter = beside.adapter();
+    let journal = Arc::clone(&adapter.0.journal);
+    let (copied_tx, copied) = mpsc::channel();
+    let (closing_tx, closing) = mpsc::channel();
+    let copy = std::thread::spawn(move || {
+        let failing = Arc::clone(&journal);
+        let hook = move || {
+            copied_tx.send(()).unwrap();
+            closing.recv().unwrap();
+            failing.fail(broken());
+        };
+        PAUSE.set(Some(("copied", Box::new(hook))));
+        let _ = journal.copy();
+    });
+    copied.recv().unwrap();
+    let hook = move || closing_tx.send(()).unwrap();
+    PAUSE.set(Some(("closing", Box::new(hook))));
+    let failed = Engine::close(&adapter).unwrap_err();
+    assert_eq!(failed.kind(), ErrorKind::Refused);
+    copy.join().unwrap();
+}
+
 /// The thread of the log owns no reader while it lets them go on. The database would end with the
 /// last one, and that waits for this thread.
 #[test]

@@ -238,6 +238,8 @@ impl Journal {
             }
         };
         let rows = self.rows.read().unwrap_or_else(PoisonError::into_inner);
+        #[cfg(test)]
+        crate::gate::pause("copied");
         if let Some(rows) = &*rows {
             rows.sync_data().map_err(|error| self.fail(error.into()))?;
         }
@@ -461,20 +463,28 @@ impl Journal {
         self.readers.close();
         let writer = self.writer.lock();
         let mut writer = writer.unwrap_or_else(PoisonError::into_inner);
-        if self.broken.load(Ordering::Acquire) {
+        #[cfg(test)]
+        crate::gate::pause("closing");
+        // A copy or sync that still runs ends before the look at what has failed.
+        let mut copier = lock(&self.copier);
+        drop((self.rows.write().unwrap_or_else(PoisonError::into_inner)).take());
+        drop((self.file.write().unwrap_or_else(PoisonError::into_inner)).take());
+        let broken = self.broken.load(Ordering::Acquire);
+        if broken {
             // The last connection would sync a log with a hole and then copy it.
             let keep = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
             let _ = writer.connection().set_db_config(keep, true);
         }
-        drop((self.file.write().unwrap_or_else(PoisonError::into_inner)).take());
         // An empty database in memory takes the place of each connection.
-        for connection in [&mut *lock(&self.copier), writer.connection_mut()] {
+        for connection in [&mut *copier, writer.connection_mut()] {
             let empty = Connection::open_in_memory().map_err(named_error)?;
             drop(std::mem::replace(connection, empty));
         }
-        drop((self.rows.write().unwrap_or_else(PoisonError::into_inner)).take());
         self.recent.close();
-        Ok(())
+        match broken {
+            true => Err(Error::refused()),
+            false => Ok(()),
+        }
     }
 }
 

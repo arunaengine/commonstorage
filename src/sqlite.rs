@@ -135,10 +135,10 @@ impl State {
             let _ = thread.join();
         }
         // The closed file has its rows in the tables only. If that fails, the next open does it.
-        let settled = (self.journal.writer()).map_or(Ok(()), |mut turn| turn.settle());
-        self.journal.close()?;
+        let settled = self.journal.writer().and_then(|mut turn| turn.settle());
+        let closed = self.journal.close();
         drop((self.lock.lock().unwrap_or_else(PoisonError::into_inner)).take());
-        settled
+        settled.and(closed)
     }
 }
 
