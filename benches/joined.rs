@@ -41,12 +41,6 @@ fn main() {
             if !words.iter().all(|word| title.contains(word.as_str())) {
                 continue;
             }
-            // Single commits take much longer.
-            let documents = if members == 1 {
-                documents / 5
-            } else {
-                documents
-            };
             let mut rates = Vec::new();
             let mut commits = Vec::new();
             for _ in 0..rounds {
