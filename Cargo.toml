@@ -69,6 +69,11 @@ harness = false
 required-features = ["fjall", "sqlite"]
 
 [[bench]]
+name = "joined"
+harness = false
+required-features = ["fjall", "sqlite"]
+
+[[bench]]
 name = "parallel"
 harness = false
 required-features = ["fjall", "sqlite"]
