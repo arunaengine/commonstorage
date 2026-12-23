@@ -19,6 +19,9 @@ const JOURNAL_FILE: &str = "database.sqlite-journal";
 const NEW_FILE: &str = "database.sqlite.new";
 const LOCK_FILE: &str = "lock";
 const LOCK_TRIES: usize = 3;
+/// Prepared statements that a reader keeps. Each keyspace has several, and preparing one again
+/// takes longer than most reads.
+const READER_STATEMENTS: usize = 512;
 const LOCK_PAUSE: Duration = Duration::from_millis(100);
 /// "CSTO" in the file header shows whose file it is.
 const APPLICATION_ID: i32 = 0x4353_544F;
@@ -156,7 +159,7 @@ impl Files {
         let connection = open_file(&self.database, OpenFlags::empty())?;
         let (cache_bytes, statements, patience) = match role {
             Role::Writer { cache_bytes } => (cache_bytes, 256, Duration::from_secs(5)),
-            Role::Reader => (2 << 20, 64, Duration::from_secs(5)),
+            Role::Reader => (2 << 20, READER_STATEMENTS, Duration::from_secs(5)),
             Role::Copier => (2 << 20, 8, Duration::from_millis(100)),
         };
         connection.set_prepared_statement_cache_capacity(statements);
