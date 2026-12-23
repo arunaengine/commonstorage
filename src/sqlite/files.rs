@@ -26,7 +26,7 @@ const LOCK_PAUSE: Duration = Duration::from_millis(100);
 /// "CSTO" in the file header shows whose file it is.
 const APPLICATION_ID: i32 = 0x4353_544F;
 /// Number of the stored layout. A file with a higher one is not opened.
-const LAYOUT: i32 = 1;
+const LAYOUT: i32 = 2;
 /// The write log is turned on last, so that the new file never needs one beside it.
 const SCHEMA: &str = "
 PRAGMA page_size=4096;
@@ -39,10 +39,18 @@ CREATE TABLE keyspaces(
   name TEXT NOT NULL UNIQUE,
   table_name TEXT NOT NULL,
   small_rows INTEGER NOT NULL);
+CREATE TABLE log(id INTEGER PRIMARY KEY, sequence INTEGER NOT NULL, rows BLOB NOT NULL);
 PRAGMA application_id=1129534543;
-PRAGMA user_version=1;
+PRAGMA user_version=2;
 COMMIT;
 PRAGMA journal_mode=WAL;";
+/// Brings a file of the first layout to the present one, which has blocks of rows.
+const FIRST_LAYOUT: i32 = 1;
+const ADD_BLOCKS: &str = "
+BEGIN IMMEDIATE;
+CREATE TABLE log(id INTEGER PRIMARY KEY, sequence INTEGER NOT NULL, rows BLOB NOT NULL);
+PRAGMA user_version=2;
+COMMIT;";
 /// On Unix no other process may open the file meanwhile, and the index of the log stays in
 /// memory. Windows has no such mode, so there only the lock file protects.
 const FILE_SYSTEM: &str = if cfg!(windows) {
@@ -220,7 +228,7 @@ fn check_identity(connection: &Connection) -> Result<()> {
         return Err(Error::new(ErrorKind::Damaged, message));
     }
     let layout = number("user_version")?;
-    if layout != LAYOUT {
+    if layout != LAYOUT && layout != FIRST_LAYOUT {
         let kind = match layout > LAYOUT {
             true => ErrorKind::Unsupported,
             false => ErrorKind::Damaged,
@@ -239,6 +247,9 @@ fn check_identity(connection: &Connection) -> Result<()> {
     if mode != "wal" {
         let message = format!("the file cannot use a write log, only {mode}");
         return Err(Error::new(ErrorKind::Unsupported, message));
+    }
+    if layout == FIRST_LAYOUT {
+        connection.execute_batch(ADD_BLOCKS).map_err(named_error)?;
     }
     Ok(())
 }

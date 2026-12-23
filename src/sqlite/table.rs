@@ -10,7 +10,7 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Row, Statement};
 use xxhash_rust::xxh3::{Xxh3Default, xxh3_64};
 
-use crate::changes::{KeyspaceId, Write};
+use crate::changes::KeyspaceId;
 use crate::engine::{KeyBounds, Reader, Table};
 use crate::error::{Error, ErrorKind, Result};
 use crate::paged::{Page, PageSource, PagedRows, PagedValue, Pair};
@@ -237,11 +237,15 @@ impl TableInfo {
         Ok((key.into(), PagedValue::Read(value.into())))
     }
 
-    /// Applies the writes of one commit to this table, in the order of their keys.
-    pub(crate) fn write(&self, connection: &Connection, rows: &[Write]) -> Result<()> {
+    /// Writes rows into this table, best in the order of their keys. `None` removes one.
+    pub(crate) fn write<'a>(
+        &self,
+        connection: &Connection,
+        rows: impl Iterator<Item = (&'a ByteView, &'a Option<ByteView>)>,
+    ) -> Result<()> {
         // Each is found once, and only if a row needs it.
         let (mut put, mut remove) = (None, None);
-        for Write { key, value, .. } in rows {
+        for (key, value) in rows {
             let (statement, sql) = match value {
                 Some(_) => (&mut put, &self.put),
                 None => (&mut remove, &self.remove),
@@ -358,8 +362,10 @@ impl Table for SqliteTable {
         Ok(())
     }
 
-    /// One step for the whole file, since SQLite has none for a table.
+    /// One step for the whole file, since SQLite has none for a table. Removed rows leave it with
+    /// their blocks.
     fn compact(&self) -> Result<()> {
+        self.state.journal.writer()?.settle()?;
         self.state.journal.vacuum()?;
         self.release_journal()
     }
@@ -394,7 +400,7 @@ impl Reader<SqliteTable> for SqliteSnapshot {
         let mut places = Vec::with_capacity(keys.len());
         let mut values: Vec<_> = (keys.iter().enumerate())
             .map(|(place, key)| {
-                let found = self.find(table, key);
+                let found = self.view.find(table.id, key);
                 if found.is_none() {
                     places.push(place);
                 }
@@ -410,7 +416,7 @@ impl Reader<SqliteTable> for SqliteSnapshot {
 
     fn contains_key(&self, keyspace: &SqliteTable, key: &[u8]) -> Result<bool> {
         let table = &keyspace.info;
-        match self.find(table, key) {
+        match self.view.find(table.id, key) {
             Some(value) => Ok(value.is_some()),
             None => self.read_table(table, false, |connection| table.contains(connection, key)),
         }
@@ -418,7 +424,7 @@ impl Reader<SqliteTable> for SqliteSnapshot {
 
     fn size_of(&self, keyspace: &SqliteTable, key: &[u8]) -> Result<Option<u32>> {
         let table = &keyspace.info;
-        match self.find(table, key) {
+        match self.view.find(table.id, key) {
             Some(value) => Ok(value.map(|value| value_size(&value))),
             None => self.read_table(table, None, |connection| table.size(connection, key)),
         }
@@ -434,13 +440,8 @@ impl Reader<SqliteTable> for SqliteSnapshot {
 }
 
 impl SqliteSnapshot {
-    /// What the commits after the older state have made of a row, if one of them has written it.
-    fn find(&self, table: &TableInfo, key: &[u8]) -> Option<Option<ByteView>> {
-        self.view.find(self.base(), table.id, key)
-    }
-
     fn get_row(&self, table: &TableInfo, key: &[u8]) -> Result<Option<ByteView>> {
-        match self.find(table, key) {
+        match self.view.find(table.id, key) {
             Some(value) => Ok(value),
             None => self.read_table(table, None, |connection| table.get(connection, key)),
         }
@@ -461,7 +462,7 @@ impl PageSource for TableRows {
             table.page(connection, bounds, reverse, limit)
         })?;
         let part = (bounds, reverse, limit);
-        Ok((snapshot.view).complete(snapshot.base(), table.id, page, part))
+        Ok(snapshot.view.complete(table.id, page, part))
     }
 
     fn value(&self, key: &[u8]) -> Result<Option<ByteView>> {
