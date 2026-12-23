@@ -16,7 +16,7 @@ mod writer;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::Path;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::thread::JoinHandle;
 
 use crate::buffered::{Applier, Batch, Buffered, CommitLog, Writes};
@@ -39,15 +39,15 @@ const WRITER_CACHE: u64 = 16 << 20;
 #[derive(Clone)]
 pub(crate) struct Sqlite(Arc<State>);
 
-/// The parts close in this order: readers and the log with its writer, and last the lock.
 pub(crate) struct State {
     pool: Arc<Pool>,
     tables: RwLock<BTreeMap<String, Arc<TableInfo>>>,
     commits: Arc<CommitLog<SqliteTable>>,
     files: Arc<Files>,
     journal: Arc<Journal>,
-    thread: Option<JoinHandle<()>>,
-    _lock: File,
+    thread: Mutex<Option<JoinHandle<()>>>,
+    /// Gone after a close, so that the folder can be opened again.
+    lock: Mutex<Option<File>>,
 }
 
 impl Sqlite {
@@ -83,8 +83,8 @@ impl Sqlite {
             commits: Arc::default(),
             files,
             journal,
-            thread: Some(thread),
-            _lock: lock,
+            thread: Mutex::new(Some(thread)),
+            lock: Mutex::new(Some(lock)),
         })))
     }
 
@@ -127,12 +127,23 @@ impl State {
     }
 }
 
-impl Drop for State {
-    fn drop(&mut self) {
+impl State {
+    /// Closes the readers, then the log with its writer, and last the lock.
+    fn close(&self) -> Result<()> {
         self.journal.stop();
-        if let Some(thread) = self.thread.take() {
+        let mut thread = self.thread.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(thread) = thread.take() {
             let _ = thread.join();
         }
+        self.journal.close()?;
+        drop((self.lock.lock().unwrap_or_else(PoisonError::into_inner)).take());
+        Ok(())
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        let _ = self.close();
     }
 }
 
@@ -198,6 +209,11 @@ impl Engine for Sqlite {
 
     fn sync(&self, durability: Durability) -> Result<()> {
         self.0.journal.sync(durability)
+    }
+
+    fn close(&self) -> Result<()> {
+        let synced = self.0.journal.sync(Durability::SyncAll);
+        synced.and(self.0.close())
     }
 
     fn is_refused(&self) -> bool {

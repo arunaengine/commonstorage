@@ -45,6 +45,10 @@ impl WriteConnection {
         &self.connection
     }
 
+    pub(crate) fn connection_mut(&mut self) -> &mut Connection {
+        &mut self.connection
+    }
+
     pub(crate) fn sequence(&self) -> u64 {
         self.sequence
     }

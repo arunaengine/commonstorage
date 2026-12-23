@@ -4,7 +4,7 @@
 
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 use std::time::Duration;
 
 use rusqlite::config::DbConfig;
@@ -37,8 +37,8 @@ pub(crate) const VACUUM_PAGES: i64 = 1000;
 
 /// The log of an open database. The writer closes last, since the last connection empties it.
 pub(crate) struct Journal {
-    /// Another handle of the log file, so that a sync needs no turn to write.
-    file: File,
+    /// Another handle of the log file, so that a sync needs no turn to write. Gone after a close.
+    file: RwLock<Option<File>>,
     /// The turn to sync that handle.
     syncing: Mutex<()>,
     copier: Mutex<Connection>,
@@ -49,6 +49,8 @@ pub(crate) struct Journal {
     pub(crate) recent: Recent,
     /// Set by a write or sync with an unknown outcome. Nothing is written after it.
     broken: AtomicBool,
+    /// Set by a close, before it waits for those who use a connection.
+    closed: AtomicBool,
     /// Frames at which the log is to start again from its beginning.
     limit: u32,
     /// Whether a full log is copied but for a little, so that a commit may start it again.
@@ -105,12 +107,13 @@ impl Journal {
         Ok(Self {
             numbers: Numbers::new(writer.sequence()),
             recent: Recent::new(writer.sequence(), (bytes / 4).min(RECENT_BYTES) as usize),
-            file,
+            file: RwLock::new(Some(file)),
             syncing: Mutex::default(),
             copier: Mutex::new(copier),
             writer: Mutex::new(writer),
             readers,
             broken: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
             limit,
             ready: AtomicBool::new(false),
             held: AtomicU64::new(0),
@@ -133,8 +136,11 @@ impl Journal {
         Ok(WriterTurn::new(self, writer))
     }
 
-    /// Fails once a write or sync had an unknown outcome.
+    /// Fails after a close and once a write or sync had an unknown outcome.
     pub(crate) fn check(&self) -> Result<()> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Error::closed());
+        }
         match self.broken.load(Ordering::Acquire) {
             true => Err(Error::refused()),
             false => Ok(()),
@@ -162,10 +168,12 @@ impl Journal {
         // The system reports a failed write to one sync only, so the next waits for its note.
         let _turn = lock(&self.syncing);
         self.check()?;
-        let synced = match durability {
-            Durability::Buffer => return Ok(()),
-            Durability::SyncData => self.file.sync_data(),
-            Durability::SyncAll => self.file.sync_all(),
+        let file = self.file();
+        let synced = match (durability, &*file) {
+            (_, None) => return Err(Error::closed()),
+            (Durability::Buffer, _) => return Ok(()),
+            (Durability::SyncData, Some(file)) => file.sync_data(),
+            (Durability::SyncAll, Some(file)) => file.sync_all(),
         };
         synced.map_err(|error| self.fail(error.into()))?;
         // Another sync may have failed and taken the report of lost pages with it.
@@ -173,7 +181,14 @@ impl Journal {
     }
 
     pub(crate) fn bytes(&self) -> Result<u64> {
-        Ok(self.file.metadata()?.len())
+        match &*self.file() {
+            Some(file) => Ok(file.metadata()?.len()),
+            None => Err(Error::closed()),
+        }
+    }
+
+    fn file(&self) -> RwLockReadGuard<'_, Option<File>> {
+        self.file.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Copies rows from the log into the database file as far as no snapshot needs the old
@@ -390,14 +405,17 @@ impl Journal {
     }
 }
 
-impl Drop for Journal {
-    fn drop(&mut self) {
+impl Journal {
+    /// Closes all connections, the writer last, since the last connection empties the log. Those
+    /// who use one finish before. The thread of the log has ended.
+    pub(crate) fn close(&self) -> Result<()> {
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
         self.readers.close();
-        let writer = self
-            .writer
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner);
-        if *self.broken.get_mut() {
+        let writer = self.writer.lock();
+        let mut writer = writer.unwrap_or_else(PoisonError::into_inner);
+        if self.broken.load(Ordering::Acquire) {
             // The last connection would sync a log with a hole and then copy it.
             let keep = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
             let _ = writer.connection().set_db_config(keep, true);
@@ -405,6 +423,19 @@ impl Drop for Journal {
             // Without it the numbers go on from the stored bound.
             let _ = writer.store_sequence();
         }
+        drop((self.file.write().unwrap_or_else(PoisonError::into_inner)).take());
+        // An empty database in memory takes the place of each connection.
+        for connection in [&mut *lock(&self.copier), writer.connection_mut()] {
+            let empty = Connection::open_in_memory().map_err(named_error)?;
+            drop(std::mem::replace(connection, empty));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Journal {
+    fn drop(&mut self) {
+        let _ = self.close();
     }
 }
 

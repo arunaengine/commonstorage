@@ -938,6 +938,25 @@ fn full_disk_recovers() {
     assert_eq!(adapter.sequence().unwrap(), before + 1);
 }
 
+/// A close waits for a connection that a read has in hand, so that no file stays open.
+#[test]
+fn close_awaits_reads() {
+    let place = Place::new();
+    let adapter = place.adapter();
+    let idle = adapter.0.pool.take().unwrap();
+    std::thread::scope(|scope| {
+        // It ends also after a failed check.
+        let idle = idle;
+        let closing = scope.spawn(|| Engine::close(&adapter));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!closing.is_finished());
+        drop(idle);
+        closing.join().unwrap().unwrap();
+    });
+    let refused = adapter.0.pool.take().map(drop).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Closed);
+}
+
 /// SQLite ends the transaction of a snapshot after some errors. Later rows must not appear.
 #[test]
 fn ended_snapshot_fails() {

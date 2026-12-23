@@ -3,13 +3,14 @@
 //! complete it, and snapshots share those that are left when there are many.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 
 use crate::error::{Error, ErrorKind, Result};
+use crate::gate::thread_number;
 use crate::sqlite::State;
 use crate::sqlite::errors::named_error;
 use crate::sqlite::files::{Files, Role};
@@ -34,7 +35,7 @@ pub(crate) struct SqliteSnapshot {
 /// A read transaction on a connection of its own.
 pub(crate) struct Pin {
     state: Arc<State>,
-    connection: Mutex<Option<Connection>>,
+    connection: Mutex<Option<ReadConnection>>,
     /// The number of the state that the connection shows.
     sequence: u64,
 }
@@ -65,6 +66,11 @@ impl SqliteSnapshot {
             sequence,
         });
         state.pool.enter(&pin);
+        // A close has either found it there or is found here.
+        if state.pool.is_closed() {
+            pin.take();
+            return Err(Error::closed());
+        }
         Ok(Self { pin, view })
     }
 
@@ -92,6 +98,7 @@ impl SqliteSnapshot {
         // SQLite ends a transaction whose read failed. Rows of later commits would follow.
         match &*connection.unwrap_or_else(PoisonError::into_inner) {
             Some(connection) if !connection.is_autocommit() => read(connection),
+            _ if self.pin.state.pool.is_closed() => Err(Error::closed()),
             _ => {
                 let message = "an earlier failed read has ended this snapshot";
                 Err(Error::new(ErrorKind::Io, message))
@@ -101,12 +108,18 @@ impl SqliteSnapshot {
 }
 
 impl Pin {
+    /// Takes the connection away once no read uses it.
+    fn take(&self) -> Option<ReadConnection> {
+        let connection = self.connection.lock();
+        connection.unwrap_or_else(PoisonError::into_inner).take()
+    }
+
     /// Begins its state again, which has to be the present one still. If the log is copied as a
     /// whole by now, the state needs only the database file from then on.
     fn renew(&self) {
         let connection = self.connection.lock();
         let mut connection = connection.unwrap_or_else(PoisonError::into_inner);
-        let failed = |open: &Connection| !open.is_autocommit() && fix_state(open).is_err();
+        let failed = |open: &ReadConnection| !open.is_autocommit() && fix_state(open).is_err();
         if connection.as_ref().is_some_and(failed) {
             // It could show a later state from now on, so its reads have to fail.
             *connection = None;
@@ -116,9 +129,7 @@ impl Pin {
 
 impl Drop for Pin {
     fn drop(&mut self) {
-        let connection = self.connection.get_mut();
-        let connection = connection.unwrap_or_else(PoisonError::into_inner).take();
-        if let Some(connection) = connection {
+        if let Some(connection) = self.take() {
             // The next reader gets this state as it is if the rows of later commits complete it.
             let parked = (!connection.is_autocommit()).then_some(self.sequence);
             self.state.pool.give(IdleConnection { connection, parked });
@@ -143,12 +154,31 @@ pub(crate) struct Pool {
     idle: Box<[Part<Idle>]>,
     kept: usize,
     open: [Part<Pins>; PARTS],
+    /// Set by a close, after which no connection is given or taken back.
+    closed: AtomicBool,
+    /// Every connection has a clone, so that a close can wait for those that are in use.
+    using: Arc<()>,
 }
 
 /// Threads that use different parts share no cache line.
 #[derive(Default)]
 #[repr(align(128))]
 struct Part<T>(Mutex<T>);
+
+/// A connection for reads.
+pub(crate) struct ReadConnection {
+    connection: Connection,
+    /// Dropped after the connection, which is closed by then.
+    _using: Arc<()>,
+}
+
+impl std::ops::Deref for ReadConnection {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.connection
+    }
+}
 
 /// Open snapshots by the number of their state and their place in memory, the oldest first.
 type Pins = BTreeMap<(u64, usize), Weak<Pin>>;
@@ -161,7 +191,7 @@ struct Idle {
 }
 
 pub(crate) struct IdleConnection {
-    pub(crate) connection: Connection,
+    pub(crate) connection: ReadConnection,
     /// The number of the state in which the connection still is.
     pub(crate) parked: Option<u64>,
 }
@@ -185,16 +215,14 @@ impl Pool {
             idle: (0..cores.max(4)).map(|_| Part::default()).collect(),
             kept: (cores * 2).max(8),
             open: Default::default(),
+            closed: AtomicBool::new(false),
+            using: Arc::default(),
         }
     }
 
     /// All parts of the idle connections, that of this thread first.
     fn idle(&self) -> impl Iterator<Item = MutexGuard<'_, Idle>> {
-        static LAST: AtomicUsize = AtomicUsize::new(0);
-        thread_local! {
-            static OWN: usize = LAST.fetch_add(1, Ordering::Relaxed);
-        }
-        let own = OWN.with(|own| own % self.idle.len());
+        let own = thread_number() % self.idle.len();
         let (others, first) = self.idle.split_at(own);
         first.iter().chain(others).map(|part| lock(&part.0))
     }
@@ -208,8 +236,12 @@ impl Pool {
     pub(crate) fn take(&self) -> Result<IdleConnection> {
         match self.pop() {
             Some(idle) => Ok(idle),
+            None if self.is_closed() => Err(Error::closed()),
             None => {
-                let connection = self.files.connect(Role::Reader)?;
+                let connection = ReadConnection {
+                    connection: self.files.connect(Role::Reader)?,
+                    _using: Arc::clone(&self.using),
+                };
                 // Loads the names of all tables now, and not while the caller holds a lock.
                 read_sequence(&connection)?;
                 let parked = None;
@@ -256,7 +288,7 @@ impl Pool {
         let Some(mut kept) = self.idle().find(|kept| kept.connections.len() < most) else {
             return;
         };
-        if !kept.clears || idle.leave().is_ok() {
+        if !self.is_closed() && (!kept.clears || idle.leave().is_ok()) {
             kept.connections.push(idle);
         }
     }
@@ -338,9 +370,22 @@ impl Pool {
         }
     }
 
-    /// Closes all idle connections.
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Closes all connections, also those of open snapshots, once no read uses them.
     pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
         self.idle().for_each(|mut idle| idle.connections.clear());
+        for part in &self.open {
+            let pins: Vec<_> = lock(&part.0).values().filter_map(Weak::upgrade).collect();
+            pins.iter().for_each(|pin| drop(pin.take()));
+        }
+        // Whoever has one in hand finds the note above soon.
+        while Arc::strong_count(&self.using) > 1 {
+            std::thread::sleep(WAIT_POLL);
+        }
     }
 }
 
