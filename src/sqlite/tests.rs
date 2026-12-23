@@ -6,16 +6,17 @@ use std::fs::File;
 use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 
 use byteview::ByteView;
 use rusqlite::Connection;
 
 use crate::buffered::Applier;
 use crate::engine::{AnyKeyspace, Engine, KeyBounds, Reader, Table, Writer};
-use crate::sqlite::Sqlite;
-use crate::sqlite::pool::{SqliteSnapshot, read_sequence, run};
+use crate::gate::PAUSE;
+use crate::sqlite::pool::{SqliteSnapshot, run};
 use crate::sqlite::table::{SqliteTable, checksum};
+use crate::sqlite::{Sqlite, blocks};
 use crate::{
     Database, DatabaseKind, Durability, ErrorKind, Keyspace, KeyspaceOptions, OpenOptions,
     Readable, Result,
@@ -66,20 +67,17 @@ fn table(adapter: &Sqlite) -> SqliteTable {
 }
 
 fn put(adapter: &Sqlite, table: &SqliteTable, key: u32, value: Vec<u8>) -> Result<()> {
-    put_with(adapter, table, key, value, Durability::Buffer)
-}
-
-fn put_with(
-    adapter: &Sqlite,
-    table: &SqliteTable,
-    key: u32,
-    value: Vec<u8>,
-    durability: Durability,
-) -> Result<()> {
     let mut batch = adapter.batch()?;
     batch.write(table, key.to_be_bytes().into(), Some(value.into()));
     let writes = &mut [batch.into_writes()];
-    adapter.apply(writes, durability).map(drop)
+    adapter.apply(writes, Durability::Buffer).map(drop)
+}
+
+fn remove(adapter: &Sqlite, table: &SqliteTable, key: u32) {
+    let mut batch = adapter.batch().unwrap();
+    batch.write(table, key.to_be_bytes().into(), None);
+    let writes = &mut [batch.into_writes()];
+    adapter.apply(writes, Durability::Buffer).unwrap();
 }
 
 /// Runs `read` on the present state of the file.
@@ -110,7 +108,7 @@ fn stored_layout_fixed() {
     let plain = place.plain();
     let number = |name| plain.pragma_query_one::<i64>(None, name).unwrap();
     assert_eq!(number("application_id"), 0x4353_544F);
-    assert_eq!(number("user_version"), 1);
+    assert_eq!(number("user_version"), 2);
     assert_eq!(number("page_size"), 4096);
     assert_eq!(number("auto_vacuum"), 2);
     let text = |sql: &str| plain.query_row(sql, [], |row| row.get::<_, String>(0));
@@ -125,6 +123,18 @@ fn stored_layout_fixed() {
     assert_eq!(text(sequence).unwrap(), "3");
     let layout = "SELECT sql FROM sqlite_schema WHERE name='k3_small'";
     assert!(text(layout).unwrap().ends_with("WITHOUT ROWID"));
+    // A closed file has all rows in their tables. The blocks of an open one look like this.
+    let blocks = plain.query_row("SELECT count(*) FROM log", [], |row| row.get::<_, i64>(0));
+    assert_eq!(blocks.unwrap(), 0);
+    let adapter = Place::new().adapter();
+    let table = table(&adapter);
+    let mut batch = adapter.batch().unwrap();
+    batch.write(&table, "key".into(), Some("value".into()));
+    batch.write(&table, "old".into(), None);
+    let block = blocks::encode(&[batch.into_writes()]).remove(0);
+    let rows = b"\x01\0\0\0\0\0\0\0\x02\0\0\0\x03\0\x05\0\0\0keyvalue\x03\0\xff\xff\xff\xffold";
+    assert_eq!(block[8..], *rows);
+    assert_eq!(block[..8], xxhash_rust::xxh3::xxh3_64(rows).to_le_bytes());
 }
 
 #[test]
@@ -334,34 +344,7 @@ fn restarts_beside_reads() {
     );
 }
 
-/// Rows that are not kept in memory are read from the file, also by a connection that has stayed
-/// in an older state.
-#[test]
-fn unkept_commits_shown() {
-    let place = Place::new();
-    let adapter = Sqlite::open(place.0.path(), &OpenOptions::new()).unwrap();
-    let table = table(&adapter);
-    let read = |key: u32| table.get(&key.to_be_bytes()).unwrap();
-    let base = || adapter.snapshot().unwrap().base();
-    put(&adapter, &table, 1, vec![1]).unwrap();
-    let before = base();
-    put(&adapter, &table, 1, vec![2; 2 << 20]).unwrap();
-    assert_eq!(read(1).unwrap().len(), 2 << 20, "a long commit");
-    let long = base();
-    assert!(long > before);
-    put(&adapter, &table, 2, vec![3]).unwrap();
-    assert_eq!((read(2), base()), (Some([3].into()), long));
-    let open = adapter.snapshot().unwrap();
-    table.clear().unwrap();
-    // Its connection comes back after the copy of the log that follows a clear.
-    adapter.0.journal.wait_idle();
-    drop(open);
-    assert_eq!((read(1), read(2)), (None, None));
-    assert_eq!(table.range(ALL).count(), 0);
-}
-
-/// Nobody finds the rows of a commit that failed after they were kept, although the next one
-/// has the same number.
+/// Nobody finds the rows of a commit that failed, although the next one has the same number.
 #[test]
 fn failed_rows_forgotten() {
     let place = Place::new();
@@ -374,7 +357,7 @@ fn failed_rows_forgotten() {
     };
     drop(adapter.snapshot().unwrap());
     on_writer(
-        "CREATE TEMP TRIGGER full BEFORE UPDATE ON database
+        "CREATE TEMP TRIGGER full AFTER INSERT ON log
          BEGIN SELECT RAISE(ABORT, 'injected by the test'); END",
     );
     put(&adapter, &table, 1, vec![1]).unwrap_err();
@@ -385,34 +368,135 @@ fn failed_rows_forgotten() {
     assert_eq!(table.range(ALL).count(), 2);
 }
 
-/// A scan that passes many rows removed since its state lets the next one begin in a later.
+/// A scan that passes many removed rows lets them leave memory and their table early.
 #[test]
-fn removed_rows_passed() {
+fn removed_rows_leave() {
     let place = Place::new();
+    // Its layers are so large that they do not end by themselves here.
     let adapter = Sqlite::open(place.0.path(), &OpenOptions::new()).unwrap();
     let table = table(&adapter);
-    for number in 0..200 {
-        put(&adapter, &table, number, vec![1]).unwrap();
-    }
     let first = || {
         let row = table.range(ALL).next().unwrap();
         u32::from_be_bytes(row.key().unwrap()[..].try_into().unwrap())
     };
-    let base = || adapter.snapshot().unwrap().base();
-    let before = base();
-    let remove = |number: u32| {
-        let mut batch = adapter.batch().unwrap();
-        batch.write(&table, number.to_be_bytes().into(), None);
-        let writes = &mut [batch.into_writes()];
-        adapter.apply(writes, Durability::Buffer).unwrap();
+    let moved = || adapter.snapshot().unwrap().moved();
+    (0..4_000).for_each(|key| put(&adapter, &table, key, vec![1]).unwrap());
+    let before = moved();
+    (0..500).for_each(|key| remove(&adapter, &table, key));
+    assert_eq!(first(), 500);
+    (500..1_500).for_each(|key| remove(&adapter, &table, key));
+    assert_eq!(moved(), before, "rows were moved early");
+    assert_eq!(first(), 1_500);
+    let enough = (0..20_000).find(|number| {
+        put(&adapter, &table, 9_000 + number, vec![1; 100]).unwrap();
+        moved() > before
+    });
+    enough.expect("the removed rows stay in memory");
+    assert_eq!(first(), 1_500);
+}
+
+/// Writes one more row until the connection of `old` can show no new snapshot any more.
+fn put_until_moved(adapter: &Sqlite, table: &SqliteTable, old: &SqliteSnapshot) {
+    let first = adapter.sequence().unwrap() as u32;
+    let moved = (first..first + 10_000).any(|key| {
+        put(adapter, table, key, vec![1; 1_000]).unwrap();
+        adapter.snapshot().unwrap().moved() > old.moved()
+    });
+    assert!(moved, "no rows were moved");
+}
+
+/// A snapshot that finds the connection it was to share too old takes another one, which may show
+/// later rows than were there when the snapshot began. It shows all commits until then.
+#[test]
+fn late_connection_fits() {
+    let place = Place::new();
+    let adapter = place.adapter();
+    let table = table(&adapter);
+    let empty = adapter.sequence().unwrap();
+    let old = adapter.snapshot().unwrap();
+    put_until_moved(&adapter, &table, &old);
+    let (other, rows) = (adapter.clone(), table.clone());
+    let hook = move || {
+        let snapshot = other.snapshot().unwrap();
+        put_until_moved(&other, &rows, &snapshot);
+        // Its connection is the next one.
+        drop(snapshot);
+        drop(other.snapshot().unwrap());
     };
-    (0..10).for_each(remove);
-    assert_eq!((first(), base()), (10, before));
-    (10..100).for_each(remove);
-    assert_eq!(first(), 100);
-    assert!(base() > before, "the old state is still in use");
-    remove(100);
-    assert_eq!(first(), 101);
+    PAUSE.set(Some(("shared", Box::new(hook))));
+    let snapshot = SqliteSnapshot::begin(&adapter.0, old.shared()).unwrap();
+    let expected = snapshot.sequence() - empty;
+    assert_eq!(snapshot.range(&table, ALL).count() as u64, expected);
+    assert_eq!(snapshot.sequence(), adapter.sequence().unwrap());
+}
+
+/// More threads than there are idle connections begin and end snapshots all the time, while the
+/// rows of older ones leave memory. Nobody waits for ever, and each shows all rows of its state.
+#[test]
+fn snapshots_come_go() {
+    let place = Place::new();
+    let adapter = place.adapter();
+    let table = table(&adapter);
+    let empty = adapter.sequence().unwrap();
+    let done = Arc::new(AtomicBool::new(false));
+    let (ended_tx, ended) = mpsc::channel();
+    // Threads that hang must fail the test and not hold it, so they are not joined.
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let readers = cores.clamp(4, 16) * 8;
+    for _ in 0..readers {
+        let (adapter, table) = (adapter.clone(), table.clone());
+        let (done, ended_tx) = (Arc::clone(&done), ended_tx.clone());
+        std::thread::spawn(move || {
+            while !done.load(Ordering::Acquire) {
+                let snapshot = adapter.snapshot().unwrap();
+                let count = (snapshot.sequence() - empty) as u32;
+                let last = |key: u32| Reader::get(&snapshot, &table, &key.to_be_bytes());
+                assert_eq!(last(count).unwrap(), None);
+                if let Some(key) = count.checked_sub(1) {
+                    assert!(last(key).unwrap().is_some());
+                    assert!(last(key / 2).unwrap().is_some());
+                }
+            }
+            ended_tx.send(()).unwrap();
+        });
+    }
+    let (writer, rows) = (adapter.clone(), table.clone());
+    std::thread::spawn(move || {
+        for key in 0..4_000 {
+            put(&writer, &rows, key, vec![1; 1_000]).unwrap();
+        }
+        done.store(true, Ordering::Release);
+        ended_tx.send(()).unwrap();
+    });
+    for _ in 0..=readers {
+        let ended = ended.recv_timeout(std::time::Duration::from_secs(60));
+        ended.expect("a thread waits for ever or has failed");
+    }
+}
+
+/// Whoever begins a snapshot while a clear becomes visible sees all rows or none.
+#[test]
+fn clear_seen_whole() {
+    let place = Place::new();
+    let adapter = place.adapter();
+    let table = table(&adapter);
+    (0..50).for_each(|key| put(&adapter, &table, key, vec![1]).unwrap());
+    let before = adapter.sequence().unwrap();
+    let (other, rows) = (adapter.clone(), table.clone());
+    let (seen_tx, seen) = mpsc::channel();
+    let hook = move || {
+        std::thread::spawn(move || {
+            let snapshot = other.snapshot().unwrap();
+            let count = snapshot.range(&rows, ALL).count();
+            seen_tx.send((snapshot.sequence(), count)).unwrap();
+        });
+        // Long enough for the reader, if it does not have to wait for this thread.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    PAUSE.set(Some(("cleared", Box::new(hook))));
+    table.clear().unwrap();
+    let seen = seen.recv().unwrap();
+    assert!([(before, 50), (before + 1, 0)].contains(&seen), "{seen:?}");
 }
 
 /// Large values are read when a caller asks for them, from the state of their range.
@@ -506,29 +590,27 @@ fn assert_shows(snapshot: &SqliteSnapshot, table: &SqliteTable, number: u32) {
     assert!(stored.unwrap() == vec![number as u8; 8_000].into());
 }
 
-fn vain_waits(adapter: &Sqlite) -> u64 {
-    adapter.0.journal.waits.load(Ordering::SeqCst)
-}
-
-/// A snapshot is open whenever a commit begins, and yet the log starts again and no commit waits.
-/// The snapshots show their own state all the same.
+/// A snapshot is open whenever a commit begins, and yet the log starts again. The snapshots show
+/// their own state all the same.
 #[test]
 fn restarts_beside_snapshots() {
     let place = Place::new();
     let adapter = place.adapter();
     let table = table(&adapter);
-    put_long(&adapter, &table, 0);
-    let mut open = adapter.snapshot().unwrap();
+    // So many that the first is older than the rows of two layers.
+    let mut open = VecDeque::new();
     let mut lengths = Vec::new();
-    for number in 1..1_500 {
+    for number in 0..1_500 {
         put_long(&adapter, &table, number);
-        assert_shows(&open, &table, number - 1);
-        open = adapter.snapshot().unwrap();
+        open.push_back((number, adapter.snapshot().unwrap()));
+        if open.len() > 80 {
+            let (number, snapshot) = open.pop_front().unwrap();
+            assert_shows(&snapshot, &table, number);
+        }
         lengths.push(adapter.journal_bytes().unwrap());
     }
-    assert_eq!(vain_waits(&adapter), 0);
     let longest = lengths.iter().max().unwrap();
-    assert!(*longest < 2 * LIMIT, "{longest} bytes");
+    assert!(*longest < 6 * LIMIT, "{longest} bytes");
     let restarts = lengths.windows(2).filter(|pair| pair[1] < pair[0]);
     assert!(restarts.count() > 5);
 }
@@ -544,7 +626,6 @@ fn long_snapshot_tolerated() {
     for number in 0..1_000 {
         put_long(&adapter, &table, number);
     }
-    assert_eq!(vain_waits(&adapter), 0);
     assert!(adapter.journal_bytes().unwrap() > 8 * LIMIT);
     assert_shows(&old, &table, 7);
     drop(old);
@@ -555,78 +636,8 @@ fn long_snapshot_tolerated() {
     assert_shows(&last, &table, 999_u32);
 }
 
-/// If every commit finds a snapshot from before the last one, the log needs a wait to start
-/// again. It has to double after each wait in vain, so there are few of them.
-#[test]
-fn vain_waits_rare() {
-    let place = Place::new();
-    let adapter = place.adapter();
-    let table = table(&adapter);
-    put_long(&adapter, &table, 0);
-    // This thread commits, so nobody ends them meanwhile.
-    let mut open = VecDeque::from([(0, adapter.snapshot().unwrap())]);
-    for number in 1..1_500 {
-        put_long(&adapter, &table, number);
-        open.push_back((number, adapter.snapshot().unwrap()));
-        if open.len() > 2 {
-            let (number, snapshot) = open.pop_front().unwrap();
-            assert_shows(&snapshot, &table, number);
-        }
-    }
-    let grown = adapter.journal_bytes().unwrap() / LIMIT;
-    let waits = vain_waits(&adapter);
-    assert!(grown >= 8, "{grown} times the limit");
-    let most = u64::from(grown.ilog2()) + 1;
-    assert!((1..=most).contains(&waits), "{waits} waits");
-}
-
-/// A commit that waits goes on when the older snapshots have ended, and starts the log again.
-#[test]
-fn short_wait_restarts() {
-    let place = Place::new();
-    let adapter = place.adapter();
-    let table = table(&adapter);
-    let (open_tx, open) = mpsc::channel();
-    let waited = || vain_waits(&adapter);
-    std::thread::scope(|scope| {
-        scope.spawn(move || {
-            // Keeps the last two snapshots, one of which is older than the last commit, until
-            // the next commit waits.
-            let (mut kept, mut seen) = (VecDeque::new(), 0);
-            loop {
-                match open.try_recv() {
-                    Ok(snapshot) => {
-                        kept.push_back(snapshot);
-                        kept.drain(..kept.len().saturating_sub(2));
-                    }
-                    Err(mpsc::TryRecvError::Disconnected) => return,
-                    Err(mpsc::TryRecvError::Empty) => std::thread::yield_now(),
-                }
-                let waits = waited();
-                if waits > seen {
-                    kept.extend(open.try_iter());
-                    kept.clear();
-                    seen = waits;
-                }
-            }
-        });
-        let mut longest = 0;
-        // Usually the first wait is enough, but the other thread may be late.
-        let restarted = (0..4_000).any(|number| {
-            put_long(&adapter, &table, number);
-            open_tx.send(adapter.snapshot().unwrap()).unwrap();
-            let length = adapter.journal_bytes().unwrap();
-            longest = longest.max(length);
-            length < longest
-        });
-        assert!(restarted, "{longest} bytes");
-        assert!(waited() > 0);
-        drop(open_tx);
-    });
-}
-
-/// Readers beside commits that start the log again and again see whole commits only, and the
-/// same ones as long as their snapshot is open.
+/// Readers beside commits, moves of their rows and restarts of the log see whole commits only, and
+/// the same ones as long as their snapshot is open. So many are open that they share connections.
 #[test]
 fn restarts_spare_readers() {
     const ROWS: u32 = 40;
@@ -645,8 +656,9 @@ fn restarts_spare_readers() {
     commit(0);
     let done = AtomicBool::new(false);
     let restarts = std::thread::scope(|scope| {
-        for _ in 0..4 {
+        for _ in 0..8 {
             scope.spawn(|| {
+                let mut open = VecDeque::new();
                 let shown = |snapshot: &SqliteSnapshot| {
                     let rows = snapshot.range(&table, ALL);
                     let rows: Vec<_> = rows.map(|row| row.value().unwrap()).collect();
@@ -659,9 +671,12 @@ fn restarts_spare_readers() {
                     let snapshot = adapter.snapshot().unwrap();
                     let first = shown(&snapshot);
                     assert!(first >= last, "a later snapshot shows less");
-                    std::thread::yield_now();
-                    assert!(shown(&snapshot) == first);
-                    last = first;
+                    last.clone_from(&first);
+                    open.push_back((snapshot, first));
+                    if open.len() > 12 {
+                        let (snapshot, first) = open.pop_front().unwrap();
+                        assert!(shown(&snapshot) == first);
+                    }
                 }
             });
         }
@@ -687,11 +702,11 @@ fn parked_state_serves() {
     let adapter = Sqlite::open(place.0.path(), &OpenOptions::new()).unwrap();
     let table = table(&adapter);
     put(&adapter, &table, 1, vec![0]).unwrap();
-    let base = adapter.snapshot().unwrap().base();
+    let base = adapter.snapshot().unwrap().moved();
     for number in 1..100 {
         put(&adapter, &table, 1, vec![number]).unwrap();
         let snapshot = adapter.snapshot().unwrap();
-        assert_eq!(snapshot.base(), base, "the state is another");
+        assert_eq!(snapshot.moved(), base, "the state is another");
         assert_eq!(snapshot.sequence(), adapter.sequence().unwrap());
         let stored = Reader::get(&snapshot, &table, &1_u32.to_be_bytes());
         assert_eq!(stored.unwrap(), Some([number].into()));
@@ -702,71 +717,6 @@ fn parked_state_serves() {
     drop(adapter.snapshot().unwrap());
     adapter.trim_journal().unwrap();
     assert!(adapter.0.pool.take().unwrap().parked.is_none());
-}
-
-/// Readers wait for a commit that leaves only a bound in the file. So one that syncs the start
-/// of the log or is long stores its number, although it has no durability.
-#[test]
-fn waiting_commits_numbered() {
-    let place = Place::new();
-    // Its log is large, so that its thread copies nothing meanwhile.
-    let adapter = Sqlite::open(place.0.path(), &OpenOptions::new()).unwrap();
-    let table = table(&adapter);
-    let stored = || on_file(&adapter, read_sequence).unwrap() == adapter.sequence().unwrap();
-    let put = |bytes: usize| {
-        put(&adapter, &table, 1, vec![1; bytes]).unwrap();
-        stored()
-    };
-    assert!(put(1), "the first commit begins the log");
-    let settle = || assert!((0..100).any(|_| !put(1)), "short commits are quick");
-    settle();
-    assert!(put(100_000), "a long commit");
-    assert!(!put(1));
-    put_with(&adapter, &table, 1, vec![1], Durability::SyncData).unwrap();
-    assert!(stored(), "a commit that waits for the disk");
-    assert!(!put(1));
-    adapter.trim_journal().unwrap();
-    assert!(put(1), "the first commit after a copy");
-    settle();
-    table.clear().unwrap();
-    assert!(stored(), "a clear can be long");
-    // The clear has asked for a copy of the log.
-    adapter.0.journal.wait_idle();
-    settle();
-    let last = adapter.sequence().unwrap();
-    drop((table, adapter));
-    let stored = "SELECT sequence FROM database";
-    let stored = place.plain().query_row(stored, [], |row| row.get(0));
-    assert_eq!(
-        stored,
-        Ok(last as i64),
-        "a closed file has the number itself"
-    );
-}
-
-/// Commits that fail leave it to the next one to begin the log again.
-#[test]
-fn failures_use_nothing() {
-    let place = Place::new();
-    let adapter = Sqlite::open(place.0.path(), &OpenOptions::new()).unwrap();
-    let table = table(&adapter);
-    let put = |number| put(&adapter, &table, number, vec![1]);
-    put(0).unwrap();
-    adapter.trim_journal().unwrap();
-    let on_writer = |sql| {
-        let turn = adapter.0.journal.writer().unwrap();
-        turn.connection().execute_batch(sql).unwrap();
-    };
-    on_writer(
-        "CREATE TEMP TRIGGER full BEFORE UPDATE ON database
-         BEGIN SELECT RAISE(ABORT, 'injected by the test'); END",
-    );
-    assert!((0..100).all(|number| put(number).is_err()));
-    on_writer("DROP TRIGGER full");
-    put(1).unwrap();
-    let stored = on_file(&adapter, read_sequence).unwrap();
-    let last = adapter.sequence().unwrap();
-    assert_eq!(stored, last, "readers wait for a commit that syncs");
 }
 
 /// Nobody has to ask for the space of a cleared keyspace, and older snapshots keep its rows.
@@ -834,7 +784,7 @@ fn wrong_files_refused() {
             std::fs::write(place.file("database.sqlite"), bytes).unwrap();
         }
     };
-    let newer = failure(&set("PRAGMA user_version=2"));
+    let newer = failure(&set("PRAGMA user_version=3"));
     assert_eq!(newer, ErrorKind::Unsupported);
     // The number of the file format that SQLite itself counts.
     assert_eq!(failure(&header(19, 3)), ErrorKind::Unsupported);
@@ -872,8 +822,15 @@ fn changed_byte_noticed() {
     drop((table, database));
     let mut bytes = std::fs::read(place.file("database.sqlite")).unwrap();
     for (byte, length) in [(0xA7, 1_000), (0xB3, 50)] {
-        let at = (bytes.windows(length)).position(|part| part.iter().all(|found| *found == byte));
-        bytes[at.unwrap() + length / 2] ^= 1;
+        // The block of the commit has left another copy on free pages.
+        let mut places = Vec::new();
+        for (at, part) in bytes.windows(length).enumerate() {
+            if part.iter().all(|found| *found == byte) {
+                places.push(at + length / 2);
+            }
+        }
+        assert!(!places.is_empty());
+        places.into_iter().for_each(|place| bytes[place] = byte ^ 1);
     }
     std::fs::write(place.file("database.sqlite"), bytes).unwrap();
     let database = place.open();
@@ -964,6 +921,8 @@ fn ended_snapshot_fails() {
     let adapter = place.adapter();
     let table = table(&adapter);
     put(&adapter, &table, 1, vec![1]).unwrap();
+    // Rows in memory would be found without the connection.
+    adapter.0.journal.writer().unwrap().settle().unwrap();
     let snapshot = adapter.snapshot().unwrap();
     let end = |connection: &Connection| run(connection, "ROLLBACK");
     snapshot.read_table(&table.info, (), end).unwrap();
