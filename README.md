@@ -142,7 +142,8 @@ alive. They do no harm to the new database.
   range gives the rows that it has read already and then the error `Closed` once. Values that were given out stay valid.
 - Every later call fails with `Closed`, and `is_refused` is true. Calls that cannot fail give zero or what they knew.
 - Another close waits for the first and returns the same. An error tells that the last commits with `Buffer` may not
-  survive a power loss, or that the database has refused writes before. The folder is free all the same.
+  survive a power loss, that the last rows of SQLite wait for the next open to get into their tables, or that the
+  database has refused writes before. The folder is free all the same.
 - It must not be called within the closure of `commit_joined`, where it would wait for its own commit.
 
 ## Errors

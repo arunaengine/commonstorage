@@ -1227,6 +1227,25 @@ fn close_awaits_reads() {
     assert_eq!(refused.kind(), ErrorKind::Closed);
 }
 
+/// A close that cannot move the last rows tells it, frees the folder all the same and loses none.
+#[test]
+fn failed_close_told() {
+    let place = Place::new();
+    let adapter = place.adapter();
+    let rows = table(&adapter);
+    put(&adapter, &rows, 1, vec![1; 100_000]).unwrap();
+    let turn = adapter.0.journal.writer().unwrap();
+    // The file keeps the pages that it has, and cannot get more.
+    let set = |_: &rusqlite::Row<'_>| Ok(());
+    (turn.connection().pragma(None, "max_page_count", 1, set)).unwrap();
+    drop(turn);
+    let failed = Engine::close(&adapter).unwrap_err();
+    assert_eq!(failed.kind(), ErrorKind::OutOfSpace);
+    let next = place.adapter();
+    let stored = table(&next).size_of(&1_u32.to_be_bytes()).unwrap();
+    assert_eq!(stored, Some(100_000));
+}
+
 /// The thread of the log owns no reader while it lets them go on. The database would end with the
 /// last one, and that waits for this thread.
 #[test]

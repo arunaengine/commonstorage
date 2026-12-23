@@ -455,8 +455,6 @@ impl Journal {
     /// Closes all connections, the writer last, since the last connection empties the log. Those
     /// who use one finish before. The thread of the log has ended.
     pub(crate) fn close(&self) -> Result<()> {
-        // The closed file has its rows in the tables only. If that fails, the next open does it.
-        let _ = self.writer().and_then(|mut turn| turn.settle());
         if self.closed.swap(true, Ordering::SeqCst) {
             return Ok(());
         }

@@ -127,16 +127,18 @@ impl State {
 }
 
 impl State {
-    /// Closes the readers, then the log with its writer, and last the lock.
+    /// Moves the last rows, closes the readers, then the log with its writer, and last the lock.
     fn close(&self) -> Result<()> {
         self.journal.stop();
         let mut thread = self.thread.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(thread) = thread.take() {
             let _ = thread.join();
         }
+        // The closed file has its rows in the tables only. If that fails, the next open does it.
+        let settled = (self.journal.writer()).map_or(Ok(()), |mut turn| turn.settle());
         self.journal.close()?;
         drop((self.lock.lock().unwrap_or_else(PoisonError::into_inner)).take());
-        Ok(())
+        settled
     }
 }
 
