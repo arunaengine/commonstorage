@@ -94,6 +94,32 @@ pub fn small_reads_conflict(place: &Place) {
     assert_conflict(own.commit());
 }
 
+/// Every key of one call counts as read, also a missing one and one that the transaction wrote.
+pub fn many_reads_conflict(place: &Place) {
+    let database = place.open();
+    let table = rows(&database, "rows");
+    table.insert("stored", "old").unwrap();
+    for (changed, conflicts) in [
+        ("stored", true),
+        ("own", true),
+        ("none", true),
+        ("x", false),
+    ] {
+        let mut transaction = database.transaction().unwrap();
+        transaction.insert(&table, "own", "mine");
+        let read = transaction.get_many(&table, &["none", "own", "stored"]);
+        let read: Vec<_> = read.unwrap().into_iter().map(text).collect();
+        assert_eq!(read[1..], [Some("mine".to_owned()), Some("old".to_owned())]);
+        assert_eq!(read[0], None);
+        table.insert(changed, "old").unwrap();
+        match conflicts {
+            true => assert_conflict(transaction.commit()),
+            false => transaction.commit().unwrap(),
+        }
+        table.remove("none").unwrap();
+    }
+}
+
 /// The first transaction of a new database conflicts like any later one, however many commits,
 /// snapshots and flushes come between.
 pub fn first_transaction_conflicts(place: &Place) {

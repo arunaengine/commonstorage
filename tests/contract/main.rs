@@ -10,6 +10,7 @@ mod groups;
 mod joined;
 mod keyspaces;
 mod order;
+mod reads;
 mod snapshots;
 mod support;
 
@@ -96,6 +97,7 @@ contract! {
         conflicts::absent_read_conflicts,
         conflicts::small_reads_conflict,
         conflicts::first_transaction_conflicts,
+        conflicts::many_reads_conflict,
         conflicts::range_read_conflicts,
         conflicts::unread_part_conflicts,
         conflicts::blind_writes_pass,
@@ -109,6 +111,10 @@ contract! {
         conflicts::counter_loses_nothing,
         conflicts::write_skew_fails,
         conflicts::transactions_turned_off,
+        reads::many_match_single,
+        reads::finished_commits_seen,
+        reads::open_states_stay,
+        reads::hundreds_stay_open,
         groups::waiting_share_sync,
         groups::quick_commits_pass,
         groups::groups_keep_order,
