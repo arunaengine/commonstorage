@@ -220,12 +220,18 @@ impl Totals {
         let [middle, late, most] = marks(&self.commits);
         let [_, waited, longest] = marks(&self.waits);
         let database = &store.database;
+        let long = |least| {
+            let long = self.commits.iter().filter(|took| took.as_millis() >= least);
+            long.count()
+        };
         println!(
             "{:>5.0} s {:>8.0} docs/s, {:>5.1} each, commit {middle:.2} {late:.2} {most:.2} ms, \
-             wait {waited:.2} {longest:.2} ms, memory {} MB, disk {} MB, log {} MB, buffers {} MB",
+             wait {waited:.2} {longest:.2} ms, {} over 20 ms and {} over 100, memory {} MB, disk {} MB, log {} MB, buffers {} MB",
             at.as_secs_f64(),
             self.documents as f64 / elapsed.as_secs_f64(),
             self.documents as f64 / self.commits.len() as f64,
+            long(20),
+            long(100),
             resident_bytes() >> 20,
             database.disk_bytes().unwrap() >> 20,
             database.journal_bytes().unwrap() >> 20,
