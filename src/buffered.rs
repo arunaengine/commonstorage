@@ -407,7 +407,8 @@ impl<T: Table> CommitLog<T> {
         }
         let durability = commits.iter().map(|commit| commit.durability).max();
         let durability = durability.unwrap_or(Durability::Buffer);
-        let reading = commits.iter().any(|commit| commit.reads.is_some());
+        // A single commit has no later member that could have read what it writes.
+        let reading = commits.len() > 1 && commits.iter().any(|commit| commit.reads.is_some());
         let mut earlier = WrittenKeys::new();
         let mut writes = Vec::with_capacity(commits.len());
         let mut answers = Vec::with_capacity(commits.len());
