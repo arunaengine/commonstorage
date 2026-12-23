@@ -53,6 +53,8 @@ pub(crate) struct Shared {
 pub enum Failure {
     BeforeChange,
     AfterChange,
+    /// The database itself knows that nothing changed.
+    Unapplied,
     /// The thread that runs the change panics before it.
     Panic,
 }
@@ -226,6 +228,37 @@ impl Database {
         self.0.begin()
     }
 
+    /// Commits `members` as one commit, checked in their order as if each committed after the one
+    /// before. `prepare` gets each with its place and the state it commits on, may add writes and
+    /// may refuse it. Other commits wait meanwhile, so `prepare` must not run one itself.
+    pub fn commit_joined(
+        &self,
+        members: Vec<WriteTransaction>,
+        durability: Durability,
+        mut prepare: impl FnMut(usize, &WriteTransaction, &mut WriteTransaction) -> Result<()>,
+    ) -> Vec<Result<()>> {
+        self.0.hold_commits(|| {
+            let mut joined = match self.transaction() {
+                Ok(joined) => joined.durability(durability),
+                Err(error) => return vec![Err(error.unapplied()); members.len()],
+            };
+            let accept = |(place, mut member): (usize, WriteTransaction)| {
+                member.check_joined(&joined)?;
+                prepare(place, &joined, &mut member).map_err(Error::unapplied)?;
+                // It may have read and written more.
+                member.check_joined(&joined)?;
+                joined.append(member);
+                Ok(())
+            };
+            let mut answers: Vec<_> = members.into_iter().enumerate().map(accept).collect();
+            let outcome = joined.commit_joined();
+            for answer in answers.iter_mut().filter(|answer| answer.is_ok()) {
+                answer.clone_from(&outcome);
+            }
+            answers
+        })
+    }
+
     /// Brings every visible commit to at least `durability`. Callers that wait together share
     /// one sync, and one without anything to do is skipped. `Buffer` always asks the database,
     /// may wait for a running sync, and fails if writes are refused.
@@ -281,10 +314,7 @@ impl Database {
     /// Runs `work` while no commit runs and all of them wait.
     #[cfg(feature = "test-hooks")]
     pub fn hold_commits<T>(&self, work: impl FnOnce() -> T) -> T {
-        each_engine!(AnyEngine, &self.0.engine, engine => {
-            let _lead = crate::buffered::Applier::log(engine).lead();
-            work()
-        })
+        self.0.hold_commits(work)
     }
 
     /// Commits that wait for another one now.
@@ -317,6 +347,14 @@ impl Shared {
             _ => std::mem::forget(unknown),
         }
         result
+    }
+
+    /// Runs `work` while no commit runs and all of them wait.
+    fn hold_commits<T>(&self, work: impl FnOnce() -> T) -> T {
+        each_engine!(AnyEngine, &self.engine, engine => {
+            let _lead = crate::buffered::Applier::log(engine).lead();
+            work()
+        })
     }
 
     /// Runs upkeep that changes no row, so that its failure leaves writes possible. Only the
@@ -392,6 +430,7 @@ impl Shared {
         match next {
             None => change(),
             Some((Failure::BeforeChange, error)) => Err(error),
+            Some((Failure::Unapplied, error)) => Err(error.unapplied()),
             Some((Failure::AfterChange, error)) => change().and(Err(error)),
             Some((Failure::Panic, error)) => panic!("{error}"),
         }

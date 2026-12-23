@@ -90,6 +90,25 @@ The words below bind every adapter. A caller may rely on them and on nothing els
   being written to disk.
 - Several threads may read in one transaction at the same time. It ends without a change when its last handle drops.
 
+## Joined commits
+
+`Database::commit_joined` serves a caller that commits the transactions of many others. It works through its members in
+their order and answers each of them, as if each had committed alone after the accepted ones before it.
+
+- A member fails with `Conflict` if something it read was written by a commit after its snapshot or by an accepted
+  member before it. Here that also holds for a member without writes, since it may still get some.
+- `prepare` then gets the place of the member, a view and the member. The view shows the last commit with the rows of all
+  accepted members before this one. Nothing is committed meanwhile, so what is read through it needs no check.
+- `prepare` may add writes to the member. They count like its own, so whoever has read such a row conflicts with it. What
+  it reads through the member itself is checked like the reads before. An error refuses the member.
+- A refused member leaves nothing behind, and the others go on.
+- All accepted members are one commit with the strongest durability that the call or one of them asks for. Of several
+  writes to a key the last one wins. The commit is never split or tried again in parts, so all of them share its outcome:
+  either nothing was changed, which `Error::is_unapplied` tells, or nobody knows.
+- Any number of members of any size can be joined. Their rows are in memory and other commits wait until the call ends,
+  so a caller sets a limit that suits it. `WriteTransaction::write_bytes` tells the size of a member.
+- Commits, syncs and upkeep of the same database must not be called within `prepare`. They would wait for its end forever.
+
 ## Durability
 
 | Value | A finished commit survives |

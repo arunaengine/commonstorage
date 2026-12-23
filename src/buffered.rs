@@ -2,7 +2,7 @@
 //! Batches and transactions that wait in memory, and the log that orders their commits and finds
 //! the reads that a later commit has changed.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -97,7 +97,7 @@ impl<T: Table> Writes<T> {
     fn note(&self, written: &mut WrittenKeys) {
         let mut keys = vec![Vec::new(); self.tables.len()];
         for row in &self.rows {
-            keys[row.table].push(row.key.clone());
+            keys[row.table].push((row.key.clone(), ()));
         }
         for (table, keys) in self.tables.iter().zip(keys) {
             written.entry(table.id()).or_default().extend(keys);
@@ -148,6 +148,8 @@ pub(crate) struct Buffered<E: Engine> {
     snapshot: E::Snapshot,
     writes: Vec<(E::Keyspace, Arc<TableWrites>)>,
     reads: Mutex<Vec<(KeyspaceId, ReadKeys)>>,
+    /// How many of the reads a joined commit has checked already.
+    checked: usize,
     ticket: Ticket<E::Keyspace>,
 }
 
@@ -165,8 +167,64 @@ impl<E: Applier> Buffered<E> {
             snapshot,
             writes: Vec::new(),
             reads: Mutex::default(),
+            checked: 0,
             ticket,
         })
+    }
+
+    /// Fails if a later commit wrote what this transaction has read, or `earlier` did, which
+    /// shares a commit with it. No other commit runs, so each read is checked once.
+    pub(crate) fn check_joined(&mut self, earlier: &Self) -> Result<()> {
+        let reads = (self.reads.get_mut()).unwrap_or_else(PoisonError::into_inner);
+        let fresh = &reads[self.checked..];
+        self.checked = reads.len();
+        let changed = |(id, keys): &(KeyspaceId, ReadKeys)| {
+            let same = |(table, _): &&(E::Keyspace, _)| table.id() == *id;
+            let rows = earlier.writes.iter().find(same);
+            rows.is_some_and(|(_, rows)| keys.touch(rows))
+        };
+        match fresh.iter().any(changed) {
+            true => Err(Error::conflict()),
+            false => self.ticket.check(fresh),
+        }
+    }
+
+    /// Lays the writes of a transaction that shares the commit over those of the earlier ones.
+    pub(crate) fn append(&mut self, later: Self) {
+        for (table, rows) in later.writes {
+            let own = (self.writes.iter_mut()).find(|(own, _)| own.id() == table.id());
+            match own {
+                Some((_, own)) => Arc::make_mut(own).extend(Arc::unwrap_or_clone(rows)),
+                None => self.writes.push((table, rows)),
+            }
+        }
+    }
+
+    /// Commits for the caller that keeps all others out.
+    pub(crate) fn commit_joined(self, durability: Durability, owner: &Shared) -> Result<()> {
+        let engine = self.engine.clone();
+        let commit = self.into_commit(durability);
+        let answers = engine.log().apply(&engine, owner, vec![commit]);
+        answers.into_iter().collect()
+    }
+
+    fn into_commit(self, durability: Durability) -> Commit<E::Keyspace> {
+        // Nothing is read any more. An open snapshot would hold up the upkeep that a commit may
+        // have to wait for.
+        drop(self.snapshot);
+        let mut writes = Writes::new();
+        for (table, rows) in self.writes {
+            for (key, value) in Arc::unwrap_or_clone(rows) {
+                writes.push(writes.tables.len(), key, value);
+            }
+            writes.tables.push(table);
+        }
+        let reads = (self.reads.into_inner()).unwrap_or_else(PoisonError::into_inner);
+        Commit {
+            reads: Some((self.ticket, reads)),
+            writes,
+            durability,
+        }
     }
 
     fn own_rows(&self, keyspace: &E::Keyspace) -> Option<&Arc<TableWrites>> {
@@ -239,23 +297,10 @@ impl<E: Applier> Writer<E::Keyspace> for Buffered<E> {
     }
 
     fn commit(self, durability: Durability, owner: &Shared) -> Result<()> {
-        // Nothing is read any more. An open snapshot would hold up the upkeep that a commit may
-        // have to wait for.
-        drop(self.snapshot);
-        let mut writes = Writes::new();
-        for (table, rows) in self.writes {
-            for (key, value) in Arc::unwrap_or_clone(rows) {
-                writes.push(writes.tables.len(), key, value);
-            }
-            writes.tables.push(table);
-        }
-        let reads = (self.reads.into_inner()).unwrap_or_else(PoisonError::into_inner);
-        let commit = Commit {
-            reads: Some((self.ticket, reads)),
-            writes,
-            durability,
-        };
-        self.engine.log().commit(&self.engine, owner, commit)
+        let engine = self.engine.clone();
+        engine
+            .log()
+            .commit(&engine, owner, self.into_commit(durability))
     }
 }
 
@@ -267,7 +312,7 @@ struct Commit<T> {
 }
 
 type Reads<T> = (Ticket<T>, Vec<(KeyspaceId, ReadKeys)>);
-type WrittenKeys = HashMap<KeyspaceId, BTreeSet<ByteView>>;
+type WrittenKeys = HashMap<KeyspaceId, BTreeMap<ByteView, ()>>;
 
 /// Orders commits and remembers what each wrote while an older transaction is open.
 pub(crate) struct CommitLog<T> {
@@ -299,7 +344,6 @@ impl<T> Default for CommitLog<T> {
 
 impl<T: Table> CommitLog<T> {
     /// Waits until no commit runs and keeps all others waiting while the guard lives.
-    #[cfg(any(feature = "fjall", feature = "test-hooks"))]
     pub(crate) fn lead(&self) -> impl Drop + use<'_, T> {
         self.group.lead()
     }
@@ -428,18 +472,7 @@ impl<T: Table> CommitLog<T> {
     /// Fails if a commit after the snapshot of a transaction wrote what it read. The transaction
     /// ends with it, so its own commit is not noted for it.
     fn check(&self, reads: Option<Reads<T>>) -> Result<()> {
-        let Some((ticket, reads)) = reads else {
-            return Ok(());
-        };
-        let later = (Bound::Excluded(ticket.sequence), Bound::Unbounded);
-        let state = self.lock();
-        let changed = (state.commits.range(later)).any(|(_, written)| overlaps(&reads, written));
-        // Dropping the ticket takes the lock again.
-        drop(state);
-        match changed {
-            true => Err(Error::conflict()),
-            false => Ok(()),
-        }
+        reads.map_or(Ok(()), |(ticket, reads)| ticket.check(&reads))
     }
 
     /// Remembers a commit for open transactions that are older. One that began while it was
@@ -469,6 +502,18 @@ impl<T> CommitLog<T> {
     }
 }
 
+impl<T> Ticket<T> {
+    /// Fails if a commit after the snapshot wrote what was read.
+    fn check(&self, reads: &[(KeyspaceId, ReadKeys)]) -> Result<()> {
+        let later = (Bound::Excluded(self.sequence), Bound::Unbounded);
+        let state = self.log.lock();
+        match (state.commits.range(later)).any(|(_, written)| overlaps(reads, written)) {
+            true => Err(Error::conflict()),
+            false => Ok(()),
+        }
+    }
+}
+
 impl<T> Drop for Ticket<T> {
     fn drop(&mut self) {
         let mut state = self.log.lock();
@@ -486,20 +531,25 @@ impl<T> Drop for Ticket<T> {
     }
 }
 
-fn overlaps(reads: &[(KeyspaceId, ReadKeys)], written: &WrittenKeys) -> bool {
-    !written.is_empty()
-        && reads.iter().any(|(keyspace, keys)| {
-            let Some(rows) = written.get(keyspace) else {
-                return false;
-            };
-            match keys {
-                ReadKeys::One(key) => rows.contains(key),
-                ReadKeys::Range(start, end) => {
-                    let bounds = (start.as_ref(), end.as_ref());
-                    rows.range::<ByteView, _>(bounds).next().is_some()
-                }
+impl ReadKeys {
+    /// Whether a key that was read is among those of `rows`.
+    fn touch<V>(&self, rows: &BTreeMap<ByteView, V>) -> bool {
+        match self {
+            Self::One(key) => rows.contains_key(key),
+            Self::Range(start, end) => {
+                let bounds = (start.as_ref(), end.as_ref());
+                rows.range::<ByteView, _>(bounds).next().is_some()
             }
-        })
+        }
+    }
+}
+
+fn overlaps(reads: &[(KeyspaceId, ReadKeys)], written: &WrittenKeys) -> bool {
+    let changed = |(keyspace, keys): &(KeyspaceId, ReadKeys)| {
+        let rows = written.get(keyspace);
+        rows.is_some_and(|rows| keys.touch(rows))
+    };
+    !written.is_empty() && reads.iter().any(changed)
 }
 
 #[cfg(test)]
