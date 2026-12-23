@@ -60,6 +60,21 @@ impl<E: Applier> Batch<E> {
         Self { engine, writes }
     }
 
+    /// Commits writes that are there already.
+    pub(crate) fn commit_writes(
+        engine: &E,
+        writes: Writes<E::Keyspace>,
+        durability: Durability,
+        owner: &Shared,
+    ) -> Result<()> {
+        let commit = Commit {
+            reads: None,
+            writes,
+            durability,
+        };
+        engine.log().commit(engine, owner, commit)
+    }
+
     /// The writes as an adapter gets them, for tests of one alone.
     #[cfg(all(test, any(feature = "fjall", feature = "sqlite")))]
     pub(crate) fn into_writes(mut self) -> Writes<E::Keyspace> {
@@ -75,12 +90,7 @@ impl<E: Applier> Writer<E::Keyspace> for Batch<E> {
     }
 
     fn commit(self, durability: Durability, owner: &Shared) -> Result<()> {
-        let commit = Commit {
-            reads: None,
-            writes: self.writes,
-            durability,
-        };
-        self.engine.log().commit(&self.engine, owner, commit)
+        Self::commit_writes(&self.engine, self.writes, durability, owner)
     }
 }
 
@@ -451,7 +461,7 @@ impl<T: Table> CommitLog<T> {
 
     /// Remembers a commit for open transactions that are older. One that began while it was
     /// applied may have missed it, so it is noted after.
-    fn note(&self, sequence: u64, writes: &mut [Writes<T>]) {
+    pub(crate) fn note(&self, sequence: u64, writes: &mut [Writes<T>]) {
         let oldest = lock(&self.open).keys().next().copied();
         let mut written = lock(&self.written);
         let Some(oldest) = oldest.filter(|oldest| *oldest < sequence) else {

@@ -6,10 +6,13 @@ use std::sync::Arc;
 
 use byteview::ByteView;
 
+use crate::changes::Writes;
+use crate::config::Durability;
 use crate::database::Shared;
-use crate::engine::{AnyKeyspace, Table, each_engine};
-use crate::error::{Error, Result};
+use crate::engine::{AnyEngine, AnyKeyspace, Engine, Table, each_engine, with_keyspace};
+use crate::error::{Error, ErrorKind, Result};
 use crate::read::{Readable, Row, Rows, key_bounds, prefix_end};
+use crate::write::check_row;
 
 /// A keyspace of an open database. Clones name the same rows.
 #[derive(Clone)]
@@ -120,6 +123,37 @@ impl Keyspace {
         let mut batch = self.0.database.batch();
         batch.remove(self, key);
         batch.commit()
+    }
+
+    /// Writes many rows as one commit and removes those with `None`. They have to come in the
+    /// ascending order of their keys, each once. If there are thousands of them, other commits
+    /// wait much shorter than for a batch where the database can write them on its own first.
+    /// They may then be as durable as with [`Durability::SyncAll`], whatever is asked for.
+    pub fn commit_sorted(
+        &self,
+        rows: impl IntoIterator<Item = (ByteView, Option<ByteView>)>,
+        durability: Durability,
+    ) -> Result<()> {
+        let database = &self.0.database;
+        with_keyspace!(
+            AnyEngine, database.engine(), self.table()?,
+            (engine, table) => {
+                let mut writes = Writes::new();
+                for (key, value) in rows {
+                    check_row(&key, value.as_ref())?;
+                    if writes.rows.last().is_some_and(|last| last.key >= key) {
+                        let message = "sorted rows need ascending keys";
+                        return Err(Error::new(ErrorKind::Invalid, message));
+                    }
+                    writes.push(table, key, value);
+                }
+                if writes.rows.is_empty() {
+                    return Ok(());
+                }
+                database.sort_open(|| engine.commit_sorted(writes, durability, database))
+            },
+            Err(Error::foreign())
+        )
     }
 
     /// Replaces the value of `key` by what `update` makes of it, `None` for no row, and returns

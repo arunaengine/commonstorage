@@ -11,6 +11,7 @@ use byteview::ByteView;
 use crate::buffered::{Applier, Batch, Buffered, CommitLog};
 use crate::changes::{KeyspaceId, Writes};
 use crate::config::{Durability, KeyspaceOptions, Strengths};
+use crate::database::Shared;
 use crate::engine::{Engine, KeyBounds, Reader, Table};
 use crate::error::{Error, Result};
 use crate::paged::{Page, PageSource, PagedRows, PagedValue, Pair};
@@ -172,6 +173,15 @@ impl Engine for Memory {
 
     fn transaction(&self) -> Result<Self::Transaction> {
         Buffered::begin(self, || self.snapshot())
+    }
+
+    fn commit_sorted(
+        &self,
+        writes: Writes<MemoryTable>,
+        durability: Durability,
+        owner: &Shared,
+    ) -> Result<()> {
+        Batch::commit_writes(self, writes, durability, owner)
     }
 
     fn sync(&self, _durability: Durability) -> Result<()> {

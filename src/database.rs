@@ -5,7 +5,7 @@
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use crate::config::{DatabaseKind, Durability, KeyspaceOptions, OpenOptions, Strengths};
 use crate::engine::{
@@ -43,6 +43,9 @@ pub(crate) struct Shared {
     closed: AtomicBool,
     /// What the first close returned.
     ending: OnceLock<Result<()>>,
+    /// Held by commits of sorted rows, which wait for their turn with a part of the database in
+    /// use. A close waits for them before it takes the turn.
+    sorting: RwLock<()>,
     data_syncs: SyncGate,
     full_syncs: SyncGate,
     /// Durable commits and syncs that ran.
@@ -136,6 +139,7 @@ impl Database {
             refused: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             ending: OnceLock::new(),
+            sorting: RwLock::default(),
             data_syncs: SyncGate::default(),
             full_syncs: SyncGate::default(),
             sync_count: AtomicU64::new(0),
@@ -396,6 +400,10 @@ impl Shared {
         self.id
     }
 
+    pub(crate) fn engine(&self) -> &AnyEngine {
+        &self.engine
+    }
+
     /// Runs one commit of the database, which may hold those of several callers. `commit` returns
     /// the sequence after it.
     pub(crate) fn apply_commits(
@@ -419,8 +427,16 @@ impl Shared {
         Ok(sequence)
     }
 
+    /// Runs a commit of sorted rows while the database cannot be closed.
+    pub(crate) fn sort_open<T>(&self, commit: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _sorting = self.sorting.read().unwrap_or_else(PoisonError::into_inner);
+        self.check_refused()?;
+        commit()
+    }
+
     fn close(&self) -> Result<()> {
         let end = || {
+            let _none_sorts = self.sorting.write().unwrap_or_else(PoisonError::into_inner);
             each_engine!(AnyEngine, &self.engine, engine => {
                 // A running commit needs the database until its end. Those that wait behind this
                 // caller find the note.

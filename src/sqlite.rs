@@ -22,6 +22,7 @@ use std::thread::JoinHandle;
 use crate::buffered::{Applier, Batch, Buffered, CommitLog};
 use crate::changes::Writes;
 use crate::config::{Durability, KeyspaceOptions, OpenOptions, Strengths};
+use crate::database::Shared;
 use crate::engine::Engine;
 use crate::error::{Error, ErrorKind, Result};
 use crate::sqlite::files::{Files, Role};
@@ -60,6 +61,7 @@ impl Sqlite {
         let files = Arc::new(Files::new(folder)?);
         let lock = files.lock()?;
         files.create_missing()?;
+        let rows = files.open_rows()?;
         let cache_bytes = (options.cache_bytes.unwrap_or(0) / 4).max(WRITER_CACHE);
         let writer = files.open_writer(cache_bytes)?;
         let tables = TableInfo::load(&writer)?.into_iter();
@@ -73,7 +75,7 @@ impl Sqlite {
         let log = files.open_log()?;
         let pool = Arc::new(Pool::new(Arc::clone(&files)));
         let readers = Arc::clone(&pool);
-        let journal = Journal::new(log, copier, writer, readers, options.journal_bytes)?;
+        let journal = Journal::new([log, rows], copier, writer, readers, options.journal_bytes)?;
         let journal = Arc::new(journal);
         let thread = {
             let journal = Arc::clone(&journal);
@@ -199,6 +201,15 @@ impl Engine for Sqlite {
         // Taken before the commit log is locked, since opening a connection takes a while.
         let start = self.0.start()?;
         Buffered::begin(self, || SqliteSnapshot::begin(&self.0, start))
+    }
+
+    fn commit_sorted(
+        &self,
+        writes: Writes<SqliteTable>,
+        durability: Durability,
+        owner: &Shared,
+    ) -> Result<()> {
+        Batch::commit_writes(self, writes, durability, owner)
     }
 
     fn sync(&self, durability: Durability) -> Result<()> {
