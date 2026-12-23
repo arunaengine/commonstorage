@@ -236,25 +236,59 @@ impl<'a> WriterTurn<'a> {
             writer.next_block += 1;
         }
         recent.add(sequence, commits);
-        if let Some((place, removed)) = moved {
-            writer.owed -= part.bytes;
-            writer.blocks.drain(..removed);
-            match (place, &mut writer.moving) {
-                (None, Some(_)) => {
-                    writer.moving = None;
-                    recent.drop_moved();
-                }
-                (place, Some(moving)) => moving.place = place,
-                // Nothing is owed to rows that stay in memory.
-                (_, None) => writer.owed = 0,
-            }
+        if let Some(moved) = moved {
+            self.note_moved(moved, part.bytes);
         }
-        recent.end_full();
-        if writer.moving.is_none() {
-            let next = recent.next_moved(|| self.journal.oldest_reader());
-            writer.moving = next.map(|layer| Moving { layer, place: None });
-        }
+        recent.end_full(false);
+        self.begin_moving(|| self.journal.oldest_reader());
         Ok(sequence)
+    }
+
+    /// Notes that a commit has moved rows up to a place, or all of the layer, and removed blocks.
+    fn note_moved(&mut self, (place, removed): (Option<RowPlace>, usize), bytes: usize) {
+        let writer = &mut *self.writer;
+        writer.owed = writer.owed.saturating_sub(bytes);
+        writer.blocks.drain(..removed);
+        match (place, &mut writer.moving) {
+            (None, Some(_)) => {
+                writer.moving = None;
+                self.journal.recent.drop_moved();
+            }
+            (place, Some(moving)) => moving.place = place,
+            // Nothing is owed to rows that stay in memory.
+            (_, None) => writer.owed = 0,
+        }
+    }
+
+    fn begin_moving(&mut self, oldest: impl FnOnce() -> Option<u64>) {
+        if self.writer.moving.is_none() {
+            let next = self.journal.recent.next_moved(oldest);
+            self.writer.moving = next.map(|layer| Moving { layer, place: None });
+        }
+    }
+
+    /// Moves a part of the rows that the commits up to `last` have written, also if snapshots are
+    /// older. Returns whether more may be left.
+    pub(crate) fn settle_part(&mut self, last: u64) -> Result<bool> {
+        let recent = &self.journal.recent;
+        if recent.moved() >= last {
+            return Ok(false);
+        }
+        recent.end_full(true);
+        self.begin_moving(|| None);
+        if self.writer.moving.is_none() {
+            // The last commits have written no rows.
+            return Ok(false);
+        }
+        let until = Some(Instant::now() + MOVED_TIME);
+        let bytes = MOST_BYTES;
+        let sequence = self.writer.sequence;
+        let moved = self.commit(Durability::Buffer, sequence, |writer| {
+            let place = writer.move_part(Part { bytes, until })?;
+            Ok((place, writer.remove_blocks(recent.moved(), bytes)?))
+        })?;
+        self.note_moved(moved, bytes);
+        Ok(true)
     }
 
     /// Moves all rows into their tables, so that the file holds no block any more.

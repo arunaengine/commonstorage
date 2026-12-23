@@ -206,12 +206,14 @@ impl Recent {
         self.last.store(sequence, Ordering::Release);
     }
 
-    /// Begins another layer when the last one is full.
-    pub(crate) fn end_full(&self) {
+    /// Begins another layer when the last one is full, or when it has any rows and is the only one
+    /// although `all` are to be moved.
+    pub(crate) fn end_full(&self, all: bool) {
         let mut layers = self.change();
         let full = layers.last().is_some_and(|layer| {
             let bytes = layer.bytes.load(Ordering::Relaxed);
-            bytes > self.limit || layer.worn.load(Ordering::Relaxed)
+            let wanted = all && layers.len() == 1 && bytes > 0;
+            bytes > self.limit || layer.worn.load(Ordering::Relaxed) || wanted
         });
         if full && layers.len() < LAYERS {
             let next = Arc::new(Layer::new(self.last()));
@@ -542,7 +544,7 @@ mod tests {
                 recent.advance(last);
                 match last % 7 {
                     0 => recent.restart(last + 1),
-                    1 | 2 | 4 => recent.end_full(),
+                    1 | 2 | 4 => recent.end_full(last % 2 == 0),
                     3 | 6 => recent.drop_moved(),
                     _ => {}
                 }

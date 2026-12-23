@@ -649,6 +649,64 @@ fn snapshots_come_go() {
     }
 }
 
+/// A compaction and a clear move all rows in parts, and commits go on between them. Snapshots from
+/// before stay as they are, and the clear also removes what came in meanwhile.
+#[test]
+fn commits_beside_settling() {
+    let place = Place::new();
+    // Its layers are so large that no rows are moved by the commits.
+    let adapter = Sqlite::open(place.0.path(), &OpenOptions::new()).unwrap();
+    let (table, other) = (
+        table(&adapter),
+        adapter.open_keyspace("more", &Default::default()),
+    );
+    let other = other.unwrap();
+    let value = |key: u32| vec![key as u8; 9_000];
+    for clears in [false, true] {
+        let mut batch = adapter.batch().unwrap();
+        for key in 0..1_000_u32 {
+            batch.write(&table, key.to_be_bytes().into(), Some(value(key).into()));
+            batch.write(&other, key.to_be_bytes().into(), Some(value(key).into()));
+        }
+        adapter
+            .apply(&mut [batch.into_writes()], Durability::Buffer)
+            .unwrap();
+        let before = adapter.snapshot().unwrap();
+        let shown = before.range(&table, ALL).count();
+        let (writer, rows) = (adapter.clone(), table.clone());
+        let hook = move || {
+            put(&writer, &rows, 5, vec![1]).unwrap();
+            put(&writer, &rows, 7_000, vec![2]).unwrap();
+        };
+        PAUSE.set(Some(("settled", Box::new(hook))));
+        match clears {
+            true => table.clear().unwrap(),
+            false => table.compact().unwrap(),
+        }
+        assert!(PAUSE.take().is_none(), "all rows were moved at once");
+        assert_eq!(before.range(&table, ALL).count(), shown);
+        let old = Reader::get(&before, &table, &5_u32.to_be_bytes()).unwrap();
+        assert!(old == Some(value(5).into()));
+        let stored = |key: u32| table.get(&key.to_be_bytes()).unwrap();
+        let expected = if clears {
+            [None, None, None]
+        } else {
+            [
+                Some(vec![1].into()),
+                Some(value(6).into()),
+                Some(vec![2].into()),
+            ]
+        };
+        assert!([stored(5), stored(6), stored(7_000)] == expected);
+        assert_eq!(table.range(ALL).count(), if clears { 0 } else { 1_001 });
+        assert_eq!(other.range(ALL).count(), 1_000);
+    }
+    // Without any row left to move, both end at once.
+    adapter.open_keyspace("empty", &Default::default()).unwrap();
+    table.compact().unwrap();
+    table.clear().unwrap();
+}
+
 /// Whoever begins a snapshot while a clear becomes visible sees all rows or none.
 #[test]
 fn clear_seen_whole() {

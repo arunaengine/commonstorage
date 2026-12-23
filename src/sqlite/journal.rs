@@ -40,6 +40,8 @@ const REST_FRAMES: u32 = 2048;
 const LONG_LOG: u32 = 2;
 const SLOWED: Duration = Duration::from_micros(4);
 const MOST_SLOWED: Duration = Duration::from_millis(80);
+/// Pause between two parts of a move of all rows.
+const SETTLED_PAUSE: Duration = Duration::from_millis(1);
 /// Free pages that one step gives back. It holds up commits for some 16 milliseconds.
 pub(crate) const VACUUM_PAGES: i64 = 1000;
 
@@ -303,6 +305,19 @@ impl Journal {
             }
             Err(error) => Err(named_error(error)),
         }
+    }
+
+    /// Moves the rows of all commits until now into their tables, while others go on.
+    pub(crate) fn settle(&self) -> Result<()> {
+        let last = self.recent.last();
+        while self.writer()?.settle_part(last)? {
+            #[cfg(test)]
+            crate::gate::pause("settled");
+            self.slow_down();
+            // Whoever waits for the turn takes it.
+            std::thread::sleep(SETTLED_PAUSE);
+        }
+        Ok(())
     }
 
     /// Gives some free pages back. The file shrinks with the next copy.

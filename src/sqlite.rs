@@ -118,6 +118,8 @@ impl State {
     /// Transactions need not know of it, since none conflicts with it. It takes turns with the
     /// commits, so that it does not come between what a joined one has read and its rows.
     fn clear(&self, table: &TableInfo) -> Result<()> {
+        // Little is left then for the turn, in which all others wait.
+        self.journal.settle()?;
         let _lead = self.commits.lead();
         self.journal.writer()?.clear(table)?;
         self.journal.ask();

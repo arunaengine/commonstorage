@@ -179,8 +179,8 @@ alive. They do no harm to the new database.
   are the most, apart from what comes in while the first one is moved. `buffer_bytes` tells what they take. The larger a
   layer is, the more of its rows share a page of their table. With random keys and many rows a page is what a row costs, so
   more memory saves most of the work on the disk there.
-- A closed file has all rows in their tables. After a crash the next open moves the rest, which can take a second or two.
-  A `clear`, a `compact` and a close do the same, and commits wait meanwhile.
+- A closed file has all rows in their tables. A close moves the last ones, and after a crash the next open does, which can
+  take some seconds. A `clear` and a `compact` move them too, in small parts between other commits.
 - A snapshot or transaction reads through a connection of its own, which stays in its state and keeps its cache as long as the
   rows in memory complete it. If many are open, a further one shares the connection of another, and their reads take turns.
   So hundreds of open transactions need few connections.

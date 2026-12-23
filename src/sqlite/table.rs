@@ -365,7 +365,7 @@ impl Table for SqliteTable {
     /// One step for the whole file, since SQLite has none for a table. Removed rows leave it with
     /// their blocks.
     fn compact(&self) -> Result<()> {
-        self.state.journal.writer()?.settle()?;
+        self.state.journal.settle()?;
         self.state.journal.vacuum()?;
         self.release_journal()
     }
