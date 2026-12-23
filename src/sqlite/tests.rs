@@ -769,6 +769,28 @@ fn broken_changes_agree() {
     }
 }
 
+/// Blocks leave the file as fast as large commits add some, also when rows were replaced, so that
+/// few are left to move.
+#[test]
+fn replaced_blocks_leave() {
+    let place = Place::new();
+    let options = OpenOptions::new().journal_bytes(64 << 20);
+    let adapter = Sqlite::open(place.0.path(), &options).unwrap();
+    let table = table(&adapter);
+    let mut moved = Vec::new();
+    for bytes in [vec![1 << 20; 17], vec![9 << 20; 12]].concat() {
+        put(&adapter, &table, 1, vec![1; bytes]).unwrap();
+        let blocks = on_file(&adapter, |connection| {
+            let sql = "SELECT sum(length(rows)) FROM log";
+            Ok(connection.query_row(sql, [], |row| row.get::<_, i64>(0)))
+        });
+        let blocks = blocks.unwrap().unwrap().cast_unsigned();
+        moved.push(blocks.saturating_sub(adapter.0.journal.recent.bytes()) >> 20);
+    }
+    // At times only the blocks of rows in memory are left.
+    assert!(moved[23..].contains(&0), "{moved:?}");
+}
+
 /// Large values are read when a caller asks for them, from the state of their range.
 #[test]
 fn late_values_fit() {

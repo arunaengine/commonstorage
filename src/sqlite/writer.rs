@@ -204,10 +204,13 @@ impl<'a> WriterTurn<'a> {
         let own = commits.iter().map(layer_bytes).sum::<usize>() * MOVED_BYTES;
         self.writer.owed += own;
         let owed = self.writer.owed;
+        // Neither memory nor the file may grow on, so a commit makes more room than it takes.
+        let due = owed.min(own.max(MOST_BYTES));
         let part = if recent.is_full() {
-            // Memory must not grow on, so a commit makes more room than it takes.
-            let bytes = owed.min(own.max(MOST_BYTES));
-            Part { bytes, until: None }
+            Part {
+                bytes: due,
+                until: None,
+            }
         } else {
             let until = Some(Instant::now() + MOVED_TIME);
             let bytes = owed.min(MOST_BYTES);
@@ -221,7 +224,7 @@ impl<'a> WriterTurn<'a> {
                 return Ok(None);
             }
             let place = writer.move_part(part)?;
-            let removed = writer.remove_blocks(recent.moved(), part.bytes)?;
+            let removed = writer.remove_blocks(recent.moved(), due)?;
             Ok(Some((place, removed)))
         };
         let moved = self.commit(durability, sequence, work)?;
