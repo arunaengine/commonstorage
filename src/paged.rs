@@ -20,7 +20,7 @@ pub(crate) enum PagedValue {
 }
 
 /// Rows of the first page. Later pages double up to [`LAST_PAGE`], so short reads stay cheap.
-const FIRST_PAGE: usize = 16;
+const FIRST_PAGE: usize = 4;
 const LAST_PAGE: usize = 1024;
 
 /// The first rows of a range in reading order.
