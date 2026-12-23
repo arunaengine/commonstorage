@@ -3,6 +3,7 @@
 
 #![cfg_attr(not(any(feature = "fjall", feature = "sqlite")), allow(dead_code))]
 
+mod close;
 mod conflicts;
 mod durability;
 mod failures;
@@ -143,6 +144,7 @@ contract! {
         failures::failed_sync_refuses,
         failures::invalid_rows_fail,
         failures::conflict_refuses_nothing,
+        close::closed_handles_fail,
     ],
     durable: [
         durability::rows_survive_reopen,
@@ -153,6 +155,10 @@ contract! {
         durability::idle_sync_skipped,
         durability::torn_log_prefix,
         joined::torn_joined_whole,
+        close::close_frees_folder,
+        close::close_beside_work,
+        close::close_awaits_commit,
+        close::refused_can_close,
         failures::second_open_locked,
         failures::range_holds_folder,
         failures::reopen_accepts_writes,
