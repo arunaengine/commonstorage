@@ -259,6 +259,40 @@ fn crowd_shares_connections() {
     assert_shows(&adapter.snapshot().unwrap(), &table, 9);
 }
 
+/// Hundreds of snapshots since different commits need few connections, and so few files.
+#[test]
+fn states_share_connections() {
+    let place = Place::new();
+    let adapter = place.adapter();
+    let table = table(&adapter);
+    let open: Vec<_> = (0..600)
+        .map(|number| {
+            put(&adapter, &table, number, vec![1]).unwrap();
+            put(&adapter, &table, number / 2, vec![2]).unwrap();
+            (number, adapter.transaction().unwrap())
+        })
+        .collect();
+    let connections = adapter.0.pool.open_connections();
+    // As many as threads can use, and a few for those since a new layer.
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    assert!(connections <= 3 * cores.max(4), "{connections} connections");
+    #[cfg(target_os = "linux")]
+    {
+        let files = std::fs::read_dir("/proc/self/fd").unwrap();
+        let files = files.filter_map(|file| std::fs::read_link(file.ok()?.path()).ok());
+        let files = files
+            .filter(|file| file.starts_with(place.0.path()))
+            .count();
+        assert!(files <= 2 * connections + 8, "{files} files");
+    }
+    for (number, transaction) in &open {
+        let stored = |key: u32| transaction.get(&table, &key.to_be_bytes()).unwrap();
+        assert_eq!(stored(number / 2), Some([2].into()));
+        assert_eq!(stored(number + 1), None);
+        assert_eq!(transaction.range(&table, ALL).count(), *number as usize + 1);
+    }
+}
+
 /// Snapshots, reads and scans overlap all the time, and yet the log starts again and again.
 #[test]
 fn restarts_beside_reads() {
@@ -298,6 +332,87 @@ fn restarts_beside_reads() {
         restarts > 3,
         "{restarts} restarts, {longest} times the limit"
     );
+}
+
+/// Rows that are not kept in memory are read from the file, also by a connection that has stayed
+/// in an older state.
+#[test]
+fn unkept_commits_shown() {
+    let place = Place::new();
+    let adapter = Sqlite::open(place.0.path(), &OpenOptions::new()).unwrap();
+    let table = table(&adapter);
+    let read = |key: u32| table.get(&key.to_be_bytes()).unwrap();
+    let base = || adapter.snapshot().unwrap().base();
+    put(&adapter, &table, 1, vec![1]).unwrap();
+    let before = base();
+    put(&adapter, &table, 1, vec![2; 2 << 20]).unwrap();
+    assert_eq!(read(1).unwrap().len(), 2 << 20, "a long commit");
+    let long = base();
+    assert!(long > before);
+    put(&adapter, &table, 2, vec![3]).unwrap();
+    assert_eq!((read(2), base()), (Some([3].into()), long));
+    let open = adapter.snapshot().unwrap();
+    table.clear().unwrap();
+    // Its connection comes back after the copy of the log that follows a clear.
+    adapter.0.journal.wait_idle();
+    drop(open);
+    assert_eq!((read(1), read(2)), (None, None));
+    assert_eq!(table.range(ALL).count(), 0);
+}
+
+/// Nobody finds the rows of a commit that failed after they were kept, although the next one
+/// has the same number.
+#[test]
+fn failed_rows_forgotten() {
+    let place = Place::new();
+    let adapter = Sqlite::open(place.0.path(), &OpenOptions::new()).unwrap();
+    let table = table(&adapter);
+    put(&adapter, &table, 0, vec![0]).unwrap();
+    let on_writer = |sql| {
+        let turn = adapter.0.journal.writer().unwrap();
+        turn.connection().execute_batch(sql).unwrap();
+    };
+    drop(adapter.snapshot().unwrap());
+    on_writer(
+        "CREATE TEMP TRIGGER full BEFORE UPDATE ON database
+         BEGIN SELECT RAISE(ABORT, 'injected by the test'); END",
+    );
+    put(&adapter, &table, 1, vec![1]).unwrap_err();
+    on_writer("DROP TRIGGER full");
+    assert_eq!(table.range(ALL).count(), 1);
+    put(&adapter, &table, 2, vec![2]).unwrap();
+    assert_eq!(table.get(&1_u32.to_be_bytes()).unwrap(), None);
+    assert_eq!(table.range(ALL).count(), 2);
+}
+
+/// A scan that passes many rows removed since its state lets the next one begin in a later.
+#[test]
+fn removed_rows_passed() {
+    let place = Place::new();
+    let adapter = Sqlite::open(place.0.path(), &OpenOptions::new()).unwrap();
+    let table = table(&adapter);
+    for number in 0..200 {
+        put(&adapter, &table, number, vec![1]).unwrap();
+    }
+    let first = || {
+        let row = table.range(ALL).next().unwrap();
+        u32::from_be_bytes(row.key().unwrap()[..].try_into().unwrap())
+    };
+    let base = || adapter.snapshot().unwrap().base();
+    let before = base();
+    let remove = |number: u32| {
+        let mut batch = adapter.batch().unwrap();
+        batch.write(&table, number.to_be_bytes().into(), None);
+        let writes = &mut [batch.into_writes()];
+        adapter.apply(writes, Durability::Buffer).unwrap();
+    };
+    (0..10).for_each(remove);
+    assert_eq!((first(), base()), (10, before));
+    (10..100).for_each(remove);
+    assert_eq!(first(), 100);
+    assert!(base() > before, "the old state is still in use");
+    remove(100);
+    assert_eq!(first(), 101);
 }
 
 /// Large values are read when a caller asks for them, from the state of their range.
