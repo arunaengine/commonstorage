@@ -807,6 +807,7 @@ fn log_shrinks_again() {
     adapter.0.journal.wait_idle();
     // The log starts again with the first commit after the copy.
     put(&adapter, &table, 0, vec![2]).unwrap();
+    adapter.0.journal.wait_idle();
     assert!(adapter.journal_bytes().unwrap() <= LIMIT);
     assert_eq!(table.range(ALL).count(), 200);
 }
@@ -867,6 +868,45 @@ fn long_snapshot_tolerated() {
     put_long(&adapter, &table, 8);
     assert!(adapter.journal_bytes().unwrap() <= LIMIT);
     assert_shows(&last, &table, 999_u32);
+}
+
+/// The file of a long log that has started again is cut in steps while commits go on. None of them
+/// is lost, also not by a crash.
+#[test]
+fn long_log_cut() {
+    let place = Place::new();
+    let adapter = place.adapter();
+    let table = table(&adapter);
+    let old = adapter.snapshot().unwrap();
+    for number in 0..2_000 {
+        put(&adapter, &table, number % 300, vec![1; 8_000]).unwrap();
+    }
+    let longest = adapter.journal_bytes().unwrap();
+    assert!(longest > 10 * LIMIT, "{longest} bytes");
+    drop(old);
+    let mut lengths = vec![longest];
+    for number in 0..4_000 {
+        put(&adapter, &table, 300 + number % 200, vec![2; 8_000]).unwrap();
+        lengths.push(adapter.journal_bytes().unwrap());
+        let shorter = lengths.windows(2).filter(|pair| pair[1] < pair[0]).count();
+        if number % 200 != 0 && shorter < 8 {
+            continue;
+        }
+        adapter.0.journal.wait_idle();
+        let crashed = Place::new();
+        for name in ["database.sqlite", "database.sqlite-wal"] {
+            std::fs::copy(place.file(name), crashed.file(name)).unwrap();
+        }
+        let survivor = crashed.adapter();
+        assert_eq!(survivor.sequence().unwrap(), adapter.sequence().unwrap());
+        let rows = survivor.open_keyspace("rows", &KeyspaceOptions::default());
+        assert_eq!(rows.unwrap().range(ALL).count(), table.range(ALL).count());
+        if shorter >= 8 {
+            break;
+        }
+    }
+    let shorter = lengths.windows(2).filter(|pair| pair[1] < pair[0]);
+    assert!(shorter.count() >= 8, "the file was not cut in steps");
 }
 
 /// Readers beside commits, moves of their rows and restarts of the log see whole commits only, and

@@ -40,8 +40,13 @@ const REST_FRAMES: u32 = 2048;
 const LONG_LOG: u32 = 2;
 const SLOWED: Duration = Duration::from_micros(4);
 const MOST_SLOWED: Duration = Duration::from_millis(80);
-/// Pause between two parts of a move of all rows.
-const SETTLED_PAUSE: Duration = Duration::from_millis(1);
+/// Bytes that are cut off a log file at once. SQLite would cut it in one go within a commit, and
+/// some file systems need half a second for a few gigabytes.
+const CUT_BYTES: u64 = if cfg!(test) { 1 << 20 } else { 64 << 20 };
+/// Bytes at the start of the log, before its first frame.
+const HEAD_BYTES: u64 = 32;
+/// Pause between two parts of work that needs the turn to write.
+const PARTS_PAUSE: Duration = Duration::from_millis(1);
 /// Free pages that one step gives back. It holds up commits for some 16 milliseconds.
 pub(crate) const VACUUM_PAGES: i64 = 1000;
 
@@ -98,9 +103,6 @@ impl Journal {
     ) -> Result<Self> {
         let bytes = bytes.unwrap_or(LOG_BYTES).max(LEAST_BYTES);
         let limit = u32::try_from(bytes / FRAME_BYTES).unwrap_or(u32::MAX);
-        (writer.connection())
-            .pragma_update(None, "journal_size_limit", bytes.min(1 << 40) as i64)
-            .map_err(named_error)?;
         let work = Work {
             due: limit / 2,
             ..Work::default()
@@ -315,9 +317,30 @@ impl Journal {
             crate::gate::pause("settled");
             self.slow_down();
             // Whoever waits for the turn takes it.
-            std::thread::sleep(SETTLED_PAUSE);
+            std::thread::sleep(PARTS_PAUSE);
         }
         Ok(())
+    }
+
+    /// Cuts the file of a log that has started again down to its limit, while commits go on.
+    fn shorten(&self) -> Result<()> {
+        loop {
+            let turn = self.writer()?;
+            // Asked with the turn held, since a frame that was cut off would be a lost commit.
+            let frames = turn.frames()?.max(self.limit);
+            let used = HEAD_BYTES + u64::from(frames) * FRAME_BYTES;
+            let file = self.file();
+            let Some(file) = &*file else {
+                return Ok(());
+            };
+            let length = file.metadata()?.len();
+            if length <= used {
+                return Ok(());
+            }
+            file.set_len(used.max(length.saturating_sub(CUT_BYTES)))?;
+            drop(turn);
+            std::thread::sleep(PARTS_PAUSE);
+        }
     }
 
     /// Gives some free pages back. The file shrinks with the next copy.
@@ -346,6 +369,7 @@ impl Journal {
 
     fn tend(&self) -> Result<()> {
         self.copy()?;
+        self.shorten()?;
         while self.wastes_space()? && !lock(&self.work).stopped {
             self.vacuum()?;
             self.copy()?;
@@ -387,6 +411,9 @@ impl Journal {
         let mut work = lock(&self.work);
         if frames < work.frames {
             work.due = self.limit / 2;
+            // Its file may be longer than it has to be.
+            work.asked = true;
+            self.wake.notify_all();
         }
         work.added = frames.saturating_sub(work.frames);
         work.frames = frames;

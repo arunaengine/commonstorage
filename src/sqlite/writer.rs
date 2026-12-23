@@ -431,11 +431,17 @@ impl<'a> WriterTurn<'a> {
     /// Tells the journal how long the log is. The size of its file would not, since a log that
     /// started again is shorter than its file.
     fn note_length(&self) {
+        if let Ok(frames) = self.frames() {
+            self.journal.note_length(frames);
+        }
+    }
+
+    /// The frames of the log after the last commit.
+    pub(crate) fn frames(&self) -> Result<u32> {
         let connection = &self.writer.connection;
         let length = connection.wal_checkpoint_v2(DEFAULT_NAME, CheckpointMode::NOOP);
-        if let Ok((frames, _)) = length {
-            self.journal.note_length(u32::try_from(frames).unwrap_or(0));
-        }
+        let (frames, _) = length.map_err(named_error)?;
+        u32::try_from(frames).map_err(|error| Error::new(ErrorKind::Io, error))
     }
 
     #[cfg(test)]
