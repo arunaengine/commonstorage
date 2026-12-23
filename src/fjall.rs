@@ -22,6 +22,8 @@ use crate::config::{
 };
 use crate::engine::{Engine, KeyBounds, Reader, Table};
 use crate::error::{Error, ErrorKind, Result};
+#[cfg(test)]
+use crate::gate::pause;
 use crate::gate::{Gate, thread_number};
 use crate::memtables::Memtables;
 use crate::read::{Rows, value_size};
@@ -891,24 +893,6 @@ fn io_error(kind: std::io::ErrorKind, error: fjall::Error) -> Error {
 }
 
 #[cfg(test)]
-type Pause = (&'static str, Box<dyn FnOnce()>);
-
-#[cfg(test)]
-thread_local! {
-    /// Runs once when this thread comes to the named place, where others could come in between.
-    static PAUSE: std::cell::RefCell<Option<Pause>> = const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-fn pause(place: &str) {
-    if PAUSE.with_borrow(|pause| pause.as_ref().is_some_and(|(at, _)| *at == place))
-        && let Some((_, hook)) = PAUSE.take()
-    {
-        hook();
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use std::path::Path;
     use std::sync::{Arc, mpsc};
@@ -918,9 +902,10 @@ mod tests {
     use crate::changes::{Write, key_hash};
     use crate::engine::{AnyKeyspace, Engine, Writer};
     use crate::fjall::{
-        CompressionPolicy, FLUSH_POLL, Fjall, FjallTable, KeyspaceCreateOptions, Leveled, PAUSE,
+        CompressionPolicy, FLUSH_POLL, Fjall, FjallTable, KeyspaceCreateOptions, Leveled,
         PINNED_BYTES,
     };
+    use crate::gate::PAUSE;
     use crate::{
         Database, DatabaseKind, Durability, Keyspace, KeyspaceOptions, OpenOptions, Readable,
     };

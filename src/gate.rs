@@ -52,3 +52,21 @@ pub(crate) fn thread_number() -> usize {
     }
     OWN.with(|own| *own)
 }
+
+#[cfg(test)]
+type Pause = (&'static str, Box<dyn FnOnce()>);
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once when this thread comes to the named place, where others could come in between.
+    pub(crate) static PAUSE: std::cell::RefCell<Option<Pause>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn pause(place: &str) {
+    if PAUSE.with_borrow(|pause| pause.as_ref().is_some_and(|(at, _)| *at == place))
+        && let Some((_, hook)) = PAUSE.take()
+    {
+        hook();
+    }
+}
