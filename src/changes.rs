@@ -19,6 +19,9 @@ pub(crate) type TableWrites = BTreeMap<ByteView, Option<ByteView>>;
 /// Something for each key, by its hash.
 pub(crate) type HashedKeys<V> = HashMap<u64, V, BuildHasherDefault<KeyHash>>;
 
+/// Keys that are compared as a whole when they are sorted.
+const FEW_KEYS: usize = 8;
+
 /// The writes of one commit, first in the order they were made.
 pub(crate) struct Writes<T> {
     pub(crate) tables: Vec<T>,
@@ -144,36 +147,48 @@ impl<T: Table> Writes<T> {
         touches(rows.len(), |place| &rows[place].key, bounds)
     }
 
-    /// The places of the rows in the order of their tables and keys, and of their writes. Eight
-    /// bytes behind what the keys of a table have in common mostly tell them apart.
+    /// The places of the rows in the order of their tables and keys, and of their writes.
     fn order(&self) -> Vec<usize> {
-        let mut common: Vec<Option<(&[u8], usize)>> = vec![None; self.tables.len()];
-        for row in &self.rows {
-            let (first, length) = common[row.table].get_or_insert((&row.key, row.key.len()));
-            let same = first[..*length].iter().zip(&*row.key);
-            *length = same.take_while(|(one, other)| one == other).count();
-        }
-        let part = |row: &Write| {
-            let length = common[row.table].map_or(0, |(_, length)| length);
-            let mut part = [0; 8];
-            let rest = &row.key[length..];
-            let count = rest.len().min(8);
-            part[..count].copy_from_slice(&rest[..count]);
-            u64::from_be_bytes(part)
-        };
         let rows = self.rows.iter().enumerate();
-        let mut order: Vec<_> = rows
-            .map(|(place, row)| (row.table, part(row), place))
-            .collect();
+        let mut order: Vec<_> = rows.map(|(place, row)| (row.table as u64, place)).collect();
         order.sort_unstable();
-        // A key that ends early looks like one that goes on with zeros.
-        let same = |one: &(usize, u64, usize), next: &(usize, u64, usize)| {
-            (one.0, one.1) == (next.0, next.1)
-        };
-        for equal in order.chunk_by_mut(same).filter(|equal| equal.len() > 1) {
-            equal.sort_by(|one, next| self.rows[one.2].key.cmp(&self.rows[next.2].key));
+        for table in order.chunk_by_mut(|one, next| one.0 == next.0) {
+            self.sort_keys(table, 0);
         }
-        order.into_iter().map(|(_, _, place)| place).collect()
+        order.into_iter().map(|(_, place)| place).collect()
+    }
+
+    /// Sorts places by keys that have at least `common` bytes in common. The eight bytes behind
+    /// all that they share mostly tell them apart, and numbers are sorted fast.
+    fn sort_keys(&self, order: &mut [(u64, usize)], common: usize) {
+        let key = |place: usize| &*self.rows[place].key;
+        if order.len() <= FEW_KEYS {
+            return order.sort_by(|one, next| key(one.1)[common..].cmp(&key(next.1)[common..]));
+        }
+        let first = key(order[0].1);
+        let mut shared = first.len();
+        for (_, place) in &*order {
+            let pairs = first[common..shared].iter().zip(&key(*place)[common..]);
+            shared = common + pairs.take_while(|(one, other)| one == other).count();
+        }
+        for (part, place) in &mut *order {
+            let rest = &key(*place)[shared..];
+            let mut bytes = [0; 8];
+            let count = rest.len().min(8);
+            bytes[..count].copy_from_slice(&rest[..count]);
+            *part = u64::from_be_bytes(bytes);
+        }
+        order.sort_unstable();
+        for equal in order.chunk_by_mut(|one, next| one.0 == next.0) {
+            // A key that ends within these bytes looks like one that goes on with zeros.
+            match equal
+                .iter()
+                .all(|(_, place)| key(*place).len() >= shared + 8)
+            {
+                true => self.sort_keys(equal, shared + 8),
+                false => equal.sort_by(|one, next| key(one.1).cmp(key(next.1))),
+            }
+        }
     }
 }
 
