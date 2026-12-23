@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Measures reads of rows with keys of 20 to 90 bytes and values of 50 bytes to 20 KiB in eight
+//! Measures reads of rows with keys of 20 to 90 bytes and values of 50 bytes to 20 KiB in some
 //! keyspaces, quiet and beside commits. Words on the command line choose cases, such as `sqlite`,
 //! `beside` or `single,many`. `ROUNDS` sets the rounds, `PAUSE_US` the pause between two commits,
 //! and `COMPACT=0` leaves the rows where the first commits have put them. `HOT` limits the reads to
-//! so many rows of each keyspace. With `TURNS=1` each round waits for a line on the input and
+//! so many rows of each keyspace, and `KEYSPACES` says how many share the rows. With `TURNS=1` each round waits for a line on the input and
 //! prints its result, so that two versions can take turns.
 
 use std::collections::VecDeque;
@@ -18,15 +18,18 @@ use commonstorage::{
     Database, DatabaseKind, Keyspace, KeyspaceOptions, OpenOptions, Readable, WriteTransaction,
 };
 
-const TABLES: u64 = 8;
-/// Rows of each keyspace, four of which share the first 16 bytes of their key.
-const ROWS: u64 = 12_000;
+/// Rows of all keyspaces, four of which share the first 16 bytes of their key.
+const ALL_ROWS: u64 = 96_000;
 const GROUP: u64 = 4;
 /// Rows of one commit beside the reads, spread over all keyspaces.
 const COMMIT_ROWS: u64 = 20;
 /// Removed rows in front of the only one of a queue.
 const REMOVED: u32 = 10_000;
 const WINDOW: Duration = Duration::from_millis(80);
+
+static TABLES: LazyLock<u64> = LazyLock::new(|| setting("KEYSPACES", 8));
+/// Rows of each keyspace.
+static ROWS: LazyLock<u64> = LazyLock::new(|| ALL_ROWS / *TABLES);
 
 /// What one thread does over and over with a number of its own. It returns what it has read.
 type Work<'a> = Box<dyn FnMut(u64) -> usize + Send + 'a>;
@@ -222,14 +225,14 @@ impl Store {
     fn open(kind: DatabaseKind, folder: &Path) -> Self {
         let database = Database::open(kind, folder, OpenOptions::new()).unwrap();
         let open = |name: &str| database.keyspace(name, KeyspaceOptions::default()).unwrap();
-        let tables: Vec<_> = (0..TABLES)
+        let tables: Vec<_> = (0..*TABLES)
             .map(|table| open(&format!("rows {table}")))
             .collect();
         let queue = open("queue");
-        for start in (0..ROWS).step_by(1_000) {
+        for start in (0..*ROWS).step_by(1_000) {
             for table in &tables {
                 let mut batch = database.batch();
-                for row in start..start + 1_000 {
+                for row in start..(start + 1_000).min(*ROWS) {
                     batch.insert(table, key(row), value(row));
                 }
                 batch.commit().unwrap();
@@ -261,7 +264,7 @@ impl Store {
     }
 
     fn table(&self, step: u64) -> &Keyspace {
-        &self.tables[(step % TABLES) as usize]
+        &self.tables[(step % *TABLES) as usize]
     }
 
     fn many(&self, count: u64) -> Work<'_> {
@@ -309,7 +312,7 @@ fn keys(step: u64, count: u64) -> Vec<Vec<u8>> {
 }
 
 fn scattered(step: u64) -> u64 {
-    static HOT: LazyLock<u64> = LazyLock::new(|| setting("HOT", ROWS));
+    static HOT: LazyLock<u64> = LazyLock::new(|| setting("HOT", *ROWS));
     mixed(step) % *HOT
 }
 
