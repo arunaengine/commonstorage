@@ -115,7 +115,10 @@ impl SqliteSnapshot {
         read: impl FnOnce(&Connection) -> Result<T>,
     ) -> Result<T> {
         if table.id > self.pin.base.last {
-            return Ok(absent);
+            return match self.pin.state.pool.is_closed() {
+                true => Err(Error::closed()),
+                false => Ok(absent),
+            };
         }
         let connection = self.pin.connection.lock();
         // SQLite ends a transaction whose read failed. Rows of later commits would follow.

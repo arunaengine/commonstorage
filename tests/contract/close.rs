@@ -53,11 +53,13 @@ pub fn closed_handles_fail(place: &Place) {
     for range in &mut ranges {
         range.next().unwrap().key().unwrap();
     }
+    // The snapshot does not know this keyspace, and nothing is read of it before the close.
+    let unread = snapshot.iter(rows(&database, "newer"));
     let sequence = snapshot.sequence();
     database.close().unwrap();
     database.close().unwrap();
     database.clone().close().unwrap();
-    ranges.into_iter().for_each(assert_ends);
+    ranges.into_iter().chain([unread]).for_each(assert_ends);
     // A row that was given before may have its value already.
     if let Err(error) = late.value() {
         assert_eq!(error.kind(), ErrorKind::Closed);
