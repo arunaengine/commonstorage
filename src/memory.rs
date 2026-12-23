@@ -261,6 +261,9 @@ impl Table for MemoryTable {
     fn clear(&self) -> Result<()> {
         // In turn with the commits, as in the other adapters.
         let _lead = self.database.0.log.lead();
+        if self.database.0.closed.load(Ordering::Acquire) {
+            return Err(Error::closed());
+        }
         let mut rows = self.database.0.write();
         let sequence = rows.sequence + 1;
         rows.sequence = sequence;
@@ -384,5 +387,23 @@ impl Reader<MemoryTable> for MemorySnapshot {
     fn range(&self, keyspace: &MemoryTable, bounds: KeyBounds<'_>) -> Rows {
         let source = TableRows(self.clone(), keyspace.id);
         Rows::paged(PagedRows::new(source, bounds))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::engine::{Engine, Table};
+    use crate::memory::Memory;
+    use crate::{ErrorKind, KeyspaceOptions};
+
+    /// A clear that waited for its turn behind a close changes nothing.
+    #[test]
+    fn closed_clear_fails() {
+        let database = Memory::default();
+        let table = database
+            .open_keyspace("rows", &KeyspaceOptions::default())
+            .unwrap();
+        database.close().unwrap();
+        assert_eq!(table.clear().unwrap_err().kind(), ErrorKind::Closed);
     }
 }
