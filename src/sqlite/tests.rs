@@ -344,6 +344,177 @@ fn restarts_beside_reads() {
     );
 }
 
+/// Rows that have left memory are read from their tables, and a snapshot from before they were
+/// moved goes on to show the older ones.
+#[test]
+fn moved_rows_shown() {
+    let place = Place::new();
+    let adapter = place.adapter();
+    let table = table(&adapter);
+    let value = |snapshot: &SqliteSnapshot, key: u32| {
+        let stored = Reader::get(snapshot, &table, &key.to_be_bytes()).unwrap();
+        stored.map(|stored| (stored[0], stored.len()))
+    };
+    let mut open = VecDeque::new();
+    let mut moves = 0;
+    for round in 0..90_u8 {
+        for key in 0..50 {
+            put(&adapter, &table, key * 3 % 50, vec![round; 500]).unwrap();
+        }
+        remove(&adapter, &table, u32::from(round % 50));
+        let snapshot = adapter.snapshot().unwrap();
+        let before = open
+            .back()
+            .map(|(_, open): &(_, SqliteSnapshot)| open.moved());
+        moves += u32::from(before.is_some_and(|before| before < snapshot.moved()));
+        open.push_back((round, snapshot));
+        open.drain(..open.len().saturating_sub(6));
+        for (shown, snapshot) in &open {
+            let expected = |key: u32| (key != u32::from(*shown % 50)).then_some((*shown, 500));
+            for key in 0..50 {
+                assert_eq!(value(snapshot, key), expected(key), "{key} after {shown}");
+            }
+            assert_eq!(snapshot.range(&table, ALL).count(), 49);
+            assert_eq!(snapshot.range(&table, ALL).rev().count(), 49);
+        }
+    }
+    assert!(moves > 2, "{moves} moves");
+}
+
+/// A crash at any point between a commit and the move of its rows loses none of them, and brings
+/// back none that a later commit has replaced or removed.
+#[test]
+fn crashes_beside_moves() {
+    let place = Place::new();
+    let adapter = place.adapter();
+    let (first, second) = (
+        table(&adapter),
+        adapter.open_keyspace("more", &Default::default()),
+    );
+    let second = second.unwrap();
+    for number in 0..600_u32 {
+        let mut batch = adapter.batch().unwrap();
+        for row in 0..8 {
+            let key = (number * 7 + row * 40) % 320;
+            let value = (row % 5 > 0).then(|| vec![number as u8; 300 + number as usize].into());
+            batch.write(&first, key.to_be_bytes().into(), value.clone());
+            batch.write(&second, key.to_be_bytes().into(), value);
+        }
+        let writes = &mut [batch.into_writes()];
+        adapter.apply(writes, Durability::Buffer).unwrap();
+        if number == 300 {
+            second.clear().unwrap();
+        }
+        if number % 23 != 0 && number != 300 {
+            continue;
+        }
+        // The thread of the log would change the file while it is copied.
+        adapter.0.journal.wait_idle();
+        let crashed = Place::new();
+        for name in ["database.sqlite", "database.sqlite-wal"] {
+            std::fs::copy(place.file(name), crashed.file(name)).unwrap();
+        }
+        let survivor = crashed.adapter();
+        assert_eq!(survivor.sequence().unwrap(), adapter.sequence().unwrap());
+        for name in ["rows", "more"] {
+            let rows = |adapter: &Sqlite| -> Vec<_> {
+                let table = adapter.open_keyspace(name, &KeyspaceOptions::default());
+                let rows = table.unwrap().range(ALL);
+                rows.map(|row| row.into_inner().unwrap()).collect()
+            };
+            assert!(rows(&survivor) == rows(&adapter), "{name} after {number}");
+        }
+    }
+    let moved = adapter.snapshot().unwrap().moved();
+    assert!(moved > 400, "rows of {moved} commits were moved");
+}
+
+/// A file without blocks, as an older version wrote it, opens with its rows and its number.
+#[test]
+fn first_layout_opens() {
+    let place = Place::new();
+    let database = place.open();
+    rows(&database, "rows").insert("key", "row").unwrap();
+    let last = database.sequence().unwrap();
+    drop(database);
+    let older = "DROP TABLE log; PRAGMA user_version=1";
+    place.plain().execute_batch(older).unwrap();
+    for _ in 0..2 {
+        let database = place.open();
+        assert_eq!(database.sequence().unwrap(), last);
+        assert_eq!(
+            rows(&database, "rows").get("key").unwrap(),
+            Some("row".into())
+        );
+    }
+}
+
+/// Blocks that do not fit together are an error and never a wrong row.
+#[test]
+fn damaged_blocks_noticed() {
+    let place = Place::new();
+    drop(rows(&place.open(), "rows"));
+    let block = |change: &dyn Fn(&mut Vec<u8>)| {
+        let mut rows = b"\x01\0\0\0\0\0\0\0\x01\0\0\0\x03\0\x05\0\0\0keyvalue".to_vec();
+        change(&mut rows);
+        let checksum = xxhash_rust::xxh3::xxh3_64(&rows).to_le_bytes();
+        [&checksum[..], &rows].concat()
+    };
+    let store = |block: Vec<u8>| {
+        let plain = place.plain();
+        plain.execute("DELETE FROM log", []).unwrap();
+        let sql = "INSERT INTO log(id,sequence,rows) VALUES(1,9,?1)";
+        plain.execute(sql, [block]).unwrap();
+        drop(plain);
+        place.try_open().map(|database| {
+            let stored = rows(&database, "rows").get("key").unwrap();
+            assert_eq!(
+                (stored, database.sequence().unwrap()),
+                (Some("value".into()), 9)
+            );
+        })
+    };
+    let mut changed = block(&|_| {});
+    changed[20] ^= 1;
+    let short = block(&|rows| rows.truncate(20));
+    let foreign = block(&|rows| rows[0] = 77);
+    for wrong in [changed, short, foreign, Vec::new()] {
+        assert_eq!(store(wrong).unwrap_err().kind(), ErrorKind::Damaged);
+    }
+    store(block(&|_| {})).unwrap();
+}
+
+/// A commit that is longer than one block is there as a whole after a crash. Long rows of two
+/// keyspaces do not share a block either.
+#[test]
+fn long_commit_parts() {
+    let place = Place::new();
+    let adapter = place.adapter();
+    let names = ["rows", "rows", "more"];
+    let open = |adapter: &Sqlite, name| {
+        let table = adapter.open_keyspace(name, &KeyspaceOptions::default());
+        table.unwrap()
+    };
+    let mut batch = adapter.batch().unwrap();
+    for (number, name) in (0..).zip(names) {
+        let value = vec![number; 40 << 20];
+        batch.write(&open(&adapter, name), [number].into(), Some(value.into()));
+    }
+    let writes = batch.into_writes();
+    assert_eq!(blocks::encode(std::slice::from_ref(&writes)).len(), 3);
+    adapter.apply(&mut [writes], Durability::Buffer).unwrap();
+    adapter.0.journal.wait_idle();
+    let crashed = Place::new();
+    for name in ["database.sqlite", "database.sqlite-wal"] {
+        std::fs::copy(place.file(name), crashed.file(name)).unwrap();
+    }
+    let survivor = crashed.adapter();
+    for (number, name) in (0..).zip(names) {
+        let stored = open(&survivor, name).get(&[number]).unwrap().unwrap();
+        assert!(stored == vec![number; 40 << 20].into());
+    }
+}
+
 /// Nobody finds the rows of a commit that failed, although the next one has the same number.
 #[test]
 fn failed_rows_forgotten() {
