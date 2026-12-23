@@ -205,6 +205,10 @@ The adapter works around what it can. These cases remain:
 and none ever changes a result. A stored keyspace keeps the options it was created with. `Database::strengths` says
 what a database is good at, so that a caller can choose a strategy without asking for its name.
 
+The adapter for Fjall also keeps the rows that were written last where a read finds them without a search, up to 64 MiB
+or a quarter of `cache_bytes` if that is more. Each row that is written costs a little for it. A database that was
+opened with `transactions(false)` does without.
+
 Three uses decide more than any option:
 
 - Many keys are cheapest in one `get_many`, which reads them from one state with one turn on a connection.
