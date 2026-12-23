@@ -105,8 +105,10 @@ impl State {
         SqliteSnapshot::begin(self, self.pool.take()?)
     }
 
-    /// Transactions need not know of it, since none conflicts with it.
+    /// Transactions need not know of it, since none conflicts with it. It takes turns with the
+    /// commits, so that it does not come between what a joined one has read and its rows.
     fn clear(&self, table: &TableInfo) -> Result<()> {
+        let _lead = self.commits.lead();
         let mut turn = self.journal.writer()?;
         // It may write many pages, however short the statement is.
         let (sequence, bytes) = (turn.next(1), usize::MAX);

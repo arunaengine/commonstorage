@@ -250,6 +250,8 @@ impl Table for MemoryTable {
     }
 
     fn clear(&self) -> Result<()> {
+        // In turn with the commits, as in the other adapters.
+        let _lead = self.database.0.log.lead();
         let mut rows = self.database.0.write();
         let sequence = rows.sequence + 1;
         rows.sequence = sequence;

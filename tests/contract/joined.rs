@@ -2,6 +2,7 @@
 //! Transactions that one caller commits together, as if each committed after the one before.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use commonstorage::{
     ByteView, Database, Durability, Error, ErrorKind, Failure, Keyspace, OpenOptions, Readable,
@@ -407,6 +408,32 @@ pub fn joined_causes_conflicts(place: &Place) {
     let answers = open.map(WriteTransaction::commit);
     assert_eq!(kinds(&answers), [LOST, LOST, None]);
     assert_eq!(join(&database, later.into()), [LOST, None]);
+}
+
+/// Nothing is committed between the state that `prepare` reads and the joined commit.
+pub fn nothing_comes_between(place: &Place) {
+    let database = place.open();
+    let (table, counters) = (rows(&database, "rows"), rows(&database, "counters"));
+    counters.insert("count", "5").unwrap();
+    std::thread::scope(|scope| {
+        let prepare = |_: usize, view: &WriteTransaction, member: &mut WriteTransaction| {
+            let others = [
+                scope.spawn(|| table.insert("other", "row")),
+                scope.spawn(|| counters.clear()),
+            ];
+            // Long enough for both, if they do not have to wait for this thread.
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(others.iter().all(|other| !other.is_finished()));
+            assert_eq!(count(view, &counters), 5);
+            add(view, &counters, member, 1);
+            Ok(())
+        };
+        let members = vec![member(&database, &table, "", "a")];
+        let answers = database.commit_joined(members, Durability::Buffer, prepare);
+        assert_eq!(kinds(&answers), [None]);
+    });
+    assert_eq!(counters.iter().count(), 0, "the clear came last");
+    assert_eq!(table.iter().count(), 2);
 }
 
 /// Joined and single commits of several threads change the same counter, and none is lost.

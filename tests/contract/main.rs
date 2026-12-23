@@ -130,6 +130,7 @@ contract! {
         joined::full_disk_undone,
         joined::unknown_outcome_shared,
         joined::joined_causes_conflicts,
+        joined::nothing_comes_between,
         joined::counters_beside_commits,
         joined::joined_matches_single,
         failures::failed_commit_refuses,
