@@ -23,9 +23,9 @@ const FRAME_BYTES: u64 = PAGE_BYTES as u64 + 24;
 const PAGE_BYTES: usize = 4096;
 const LOG_BYTES: u64 = 256 << 20;
 const LEAST_BYTES: u64 = 1 << 20;
-/// Bytes of the last commits that gather in memory before their rows move to the tables, unless
-/// the log is small. The more there are, the more of them share a page of their table.
-const RECENT_BYTES: u64 = 64 << 20;
+/// The part of the log that the last commits may take in memory before their rows move to the
+/// tables. The more there are, the more of them share a page of their table.
+const LAYER_PART: u64 = 4;
 /// Tries to copy the log. The commit in the way of one needs some microseconds.
 const COPY_TRIES: usize = 1_000;
 /// Tries to copy the rest of a full log while no reader needs an older state.
@@ -35,10 +35,11 @@ const MARK_TRIES: usize = 3;
 const PASSES: usize = 8;
 /// The part of a full log that may be left.
 const REST_PART: u32 = 16;
-/// How many times longer than a full one the log may be before commits slow down, and for how
-/// long they do for each time more, at most five times that.
+/// How many times longer than a full one the log may be before commits slow down, and by how much
+/// for each frame that one has written and each time more.
 const LONG_LOG: u32 = 2;
-const SLOWED: Duration = Duration::from_millis(10);
+const SLOWED: Duration = Duration::from_micros(4);
+const MOST_SLOWED: Duration = Duration::from_millis(80);
 /// Free pages that one step gives back. It holds up commits for some 16 milliseconds.
 pub(crate) const VACUUM_PAGES: i64 = 1000;
 
@@ -73,8 +74,9 @@ pub(crate) struct Journal {
 /// What the thread has to do.
 #[derive(Default)]
 struct Work {
-    /// Frames in the log after the last commit.
+    /// Frames in the log after the last commit, and how many of them it has written.
     frames: u32,
+    added: u32,
     /// Frames at which the log is copied next.
     due: u32,
     grown: bool,
@@ -102,7 +104,7 @@ impl Journal {
             ..Work::default()
         };
         Ok(Self {
-            recent: Recent::new(writer.sequence(), (bytes / 4).min(RECENT_BYTES) as usize)?,
+            recent: Recent::new(writer.sequence(), (bytes / LAYER_PART) as usize)?,
             file: RwLock::new(Some(file)),
             syncing: Mutex::default(),
             rows: RwLock::new(Some(rows)),
@@ -243,9 +245,14 @@ impl Journal {
     /// Slows down the commit that has the turn if the log grows faster than it can be copied. A
     /// snapshot that holds it costs space and no time.
     pub(crate) fn slow_down(&self) {
-        let times = lock(&self.work).frames / self.limit;
-        if times > LONG_LOG && self.held.load(Ordering::Acquire) == 0 {
-            std::thread::sleep(SLOWED * (times - LONG_LOG).min(5));
+        let (frames, added) = {
+            let work = lock(&self.work);
+            (work.frames, work.added)
+        };
+        let times = (frames / self.limit).saturating_sub(LONG_LOG);
+        if times > 0 && self.held.load(Ordering::Acquire) == 0 {
+            let slowed = SLOWED.saturating_mul(added.saturating_mul(times));
+            std::thread::sleep(slowed.min(MOST_SLOWED));
         }
     }
 
@@ -368,6 +375,7 @@ impl Journal {
         if frames < work.frames {
             work.due = self.limit / 2;
         }
+        work.added = frames.saturating_sub(work.frames);
         work.frames = frames;
         if frames >= work.due {
             work.grown = true;

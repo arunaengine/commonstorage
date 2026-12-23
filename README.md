@@ -67,6 +67,8 @@ The words below bind every adapter. A caller may rely on them and on nothing els
 - Commits have one order. Each visible commit raises `sequence` by at least one. Upkeep may raise it too, so only an
   unchanged number says something: nothing was committed. After a reopen it is not below the number of any commit whose
   rows are still there.
+- `Keyspace::commit_sorted` writes many rows of one keyspace, which come in the order of their keys, as one commit. It
+  takes its place, conflicts and survives like any other, and it may be more durable than asked for.
 - `clear` removes every row of a keyspace at once and takes its place in the order of commits with `Buffer`. Snapshots
   and transactions opened before keep the rows. No transaction conflicts with it. A power loss before the next sync may
   leave a part of the rows, so clear only what can be built again.
@@ -171,19 +173,22 @@ alive. They do no harm to the new database.
 
 - A commit writes its rows as one block, whichever keyspaces they belong to, and keeps them in memory. Later commits move
   them into their tables, many at once in the order of their keys. An open file therefore holds the last rows twice for a
-  while, and the first layout of the file, which had no blocks, is brought to the present one when it is opened.
-- Rows gather in layers of 64 MiB, or of a quarter of `journal_bytes` if that is less. Two layers are usual and four are
-  the most, apart from what comes in while the first one is moved. `buffer_bytes` tells what they take.
+  while, and it may take as many bytes more as `buffer_bytes` tells at most. The first layout of the file, which had no
+  blocks, is brought to the present one when it is opened.
+- Rows gather in layers of a quarter of `journal_bytes`, which is 256 MiB unless it is set. Two layers are usual and four
+  are the most, apart from what comes in while the first one is moved. `buffer_bytes` tells what they take. The larger a
+  layer is, the more of its rows share a page of their table. With random keys and many rows a page is what a row costs, so
+  more memory saves most of the work on the disk there.
 - A closed file has all rows in their tables. After a crash the next open moves the rest, which can take a second or two.
   A `clear`, a `compact` and a close do the same, and commits wait meanwhile.
 - A snapshot or transaction reads through a connection of its own, which stays in its state and keeps its cache as long as the
   rows in memory complete it. If many are open, a further one shares the connection of another, and their reads take turns.
   So hundreds of open transactions need few connections.
 - Rows are moved once no open snapshot is older than they are, or when memory is full. Until then every reader can go on to a
-  later state of the file, and a log that has reached `journal_bytes`, or 256 MiB, starts again from its beginning.
+  later state of the file, and a log that has reached `journal_bytes` starts again from its beginning.
 - Commits do not wait for snapshots. One that stays open while four layers fill up costs disk space and not time. The log
   grows until it ends. If the disk is too slow for all that is written, a log of three times its limit slows down commits
-  by 10 to 50 milliseconds each.
+  by up to 80 milliseconds each.
 
 ## Known faults of Fjall 3.1.13
 
@@ -211,7 +216,7 @@ The adapter for Fjall also keeps the rows that were written last where a read fi
 or a quarter of `cache_bytes` if that is more. Each row that is written costs a little for it. A database that was
 opened with `transactions(false)` does without.
 
-Two uses decide more than any option:
+Three uses decide more than any option:
 
 - Many keys are cheapest in one `get_many`, which reads them from one state with one turn on a connection.
 - A queue whose front is removed again and again should not be read from its beginning where `deletes_in_place` is false.
@@ -219,6 +224,9 @@ Two uses decide more than any option:
   the last removed key passes none. If a queue cannot do that, it should have a keyspace of its own, which `compact`
   frees in some 10 milliseconds. SQLite passes only the rows that were removed by the last commits, and when a scan passes
   more than a thousand of them, they leave sooner.
+- 20,000 rows or more of one keyspace, such as those of an index, belong into `commit_sorted`. Fjall writes them into tables
+  of their own while other commits go on, and those then wait for a sync of these tables instead of for every row. For
+  fewer rows, and in SQLite, it is the same as a batch with sorted rows, which is the cheapest way there.
 
 # Tools
 

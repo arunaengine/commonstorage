@@ -266,7 +266,7 @@ pub struct LevelShape {
 pub struct Strengths {
     /// A sync costs about as much as a commit without one, so nothing is gained by sharing it.
     pub cheap_syncs: bool,
-    /// Deleted rows cost later scans nothing, so no compaction is needed.
+    /// Deleted rows cost later scans little and not for long, so no compaction is needed.
     pub deletes_in_place: bool,
 }
 

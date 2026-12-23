@@ -24,7 +24,7 @@ const ROW_BYTES: usize = 100;
 /// Rows that are added at once. Readers wait meanwhile.
 const ADDED_ROWS: usize = 64;
 /// Words of the filter of a layer. With the rows of a full one it is wrong about few keys.
-const FILTER_WORDS: usize = 1 << 14;
+const FILTER_WORDS: usize = 1 << 16;
 /// Removed rows that a page may pass. With more, the layer ends early, so that they leave memory
 /// and the tables soon.
 const PASSED_ROWS: usize = 1_000;
