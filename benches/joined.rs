@@ -3,7 +3,8 @@
 //! one joined commit. Words on the command line choose cases, such as `sqlite` or `beside`.
 //! `ROUNDS` sets the rounds, `DOCUMENTS` those of one round, `MEMBERS` those of one commit, and
 //! `KEYSPACES` over how many keyspaces the rows of a document are spread. `SMALL_ROWS=1` gives
-//! that hint for them.
+//! that hint for them. With `TURNS=1` each round waits for a line on the input and prints its
+//! microseconds per document, also those on a processor, so that two versions can take turns.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -26,6 +27,7 @@ fn main() {
     };
     let (rounds, documents) = (number("ROUNDS", 7), number("DOCUMENTS", 20_000));
     let (members, keyspaces) = (number("MEMBERS", 512), number("KEYSPACES", 6));
+    let turns = number("TURNS", 0) == 1;
     println!(
         "{:<26} {:>10} {:>7} {:>12} {:>12}",
         "documents per second", "median", "spread", "commit us", "longest us"
@@ -44,12 +46,26 @@ fn main() {
             let mut rates = Vec::new();
             let mut commits = Vec::new();
             for _ in 0..rounds {
+                if turns {
+                    std::io::stdin().read_line(&mut String::new()).unwrap();
+                }
                 let started = Instant::now();
                 let folder = tempfile::tempdir().expect("a temporary folder");
                 let store = Store::open(*kind, folder.path(), keyspaces);
-                let opened = started.elapsed();
+                let (opened, before) = (started.elapsed(), busy_time());
                 store.write(documents, members, open, &mut commits);
-                rates.push(documents as f64 / (started.elapsed() - opened).as_secs_f64());
+                let elapsed = (started.elapsed() - opened).as_secs_f64();
+                rates.push(documents as f64 / elapsed);
+                if turns {
+                    let busy = (busy_time() - before) as f64 / documents as f64 / 1e3;
+                    println!(
+                        "{title:<26} {:.1} {busy:.1}",
+                        elapsed / documents as f64 * 1e6
+                    );
+                }
+            }
+            if turns {
+                continue;
             }
             rates.sort_unstable_by(f64::total_cmp);
             commits.sort_unstable();
@@ -64,6 +80,13 @@ fn main() {
             );
         }
     }
+}
+
+/// Nanoseconds that this thread has been on a processor, or zero where the system does not tell.
+fn busy_time() -> u64 {
+    let times = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap_or_default();
+    let first = times.split_whitespace().next();
+    first.and_then(|time| time.parse().ok()).unwrap_or(0)
 }
 
 struct Store {
