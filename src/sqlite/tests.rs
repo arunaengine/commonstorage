@@ -82,6 +82,13 @@ fn put_with(
     adapter.apply(writes, durability).map(drop)
 }
 
+/// Runs `read` on the present state of the file.
+fn on_file<T>(adapter: &Sqlite, read: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    let mut idle = adapter.0.pool.take()?;
+    idle.leave()?;
+    read(&idle.connection)
+}
+
 /// Stored files must stay readable, so none of this may change without a new layout number.
 #[test]
 fn stored_layout_fixed() {
@@ -202,8 +209,7 @@ fn reads_use_keys() {
             }
             Ok(())
         };
-        let numbers = &adapter.0.journal.numbers;
-        adapter.0.pool.read(numbers, explain).unwrap();
+        on_file(&adapter, explain).unwrap();
     }
 }
 
@@ -557,44 +563,30 @@ fn restarts_spare_readers() {
     assert!(restarts > 0);
 }
 
-/// A reader stays in its state for the next one, which gets it only while it is the present
-/// one, and it does not hold the log meanwhile.
+/// A reader stays in its state for the next one, which completes it with the rows of the later
+/// commits, and it does not hold the log meanwhile.
 #[test]
 fn parked_state_serves() {
     let place = Place::new();
-    let adapter = place.adapter();
+    // Its log is large, so that its thread copies nothing meanwhile.
+    let adapter = Sqlite::open(place.0.path(), &OpenOptions::new()).unwrap();
     let table = table(&adapter);
-    let numbers = &adapter.0.journal.numbers;
-    let parked = || {
-        let idle = adapter.0.pool.take().unwrap();
-        idle.parked
-            .is_some_and(|sequence| numbers.is_last(sequence))
-    };
-    for number in 0..3 {
+    put(&adapter, &table, 1, vec![0]).unwrap();
+    let base = adapter.snapshot().unwrap().base();
+    for number in 1..100 {
         put(&adapter, &table, 1, vec![number]).unwrap();
-        for _ in 0..2 {
-            let stored = table.get(&1_u32.to_be_bytes()).unwrap();
-            assert_eq!(stored, Some([number].into()));
-            let snapshot = adapter.snapshot().unwrap();
-            assert_eq!(snapshot.sequence(), adapter.sequence().unwrap());
-            let stored = Reader::get(&snapshot, &table, &1_u32.to_be_bytes());
-            assert_eq!(stored.unwrap(), Some([number].into()));
-        }
+        let snapshot = adapter.snapshot().unwrap();
+        assert_eq!(snapshot.base(), base, "the state is another");
+        assert_eq!(snapshot.sequence(), adapter.sequence().unwrap());
+        let stored = Reader::get(&snapshot, &table, &1_u32.to_be_bytes());
+        assert_eq!(stored.unwrap(), Some([number].into()));
+        let stored = table.get(&1_u32.to_be_bytes()).unwrap();
+        assert_eq!(stored, Some([number].into()));
     }
-    assert!(parked());
-    // The connection that was taken is closed, so this parks another one.
-    drop(adapter.snapshot().unwrap());
-    for number in 0..200 {
-        put(&adapter, &table, number, vec![1; 8_000]).unwrap();
-    }
-    assert!(!parked());
-    // The thread of the log is done, so only the call below can end the state.
-    adapter.0.journal.wait_idle();
+    assert!(adapter.0.pool.take().unwrap().parked.is_some());
     drop(adapter.snapshot().unwrap());
     adapter.trim_journal().unwrap();
-    assert!(!parked());
-    put(&adapter, &table, 0, vec![2]).unwrap();
-    assert!(adapter.journal_bytes().unwrap() <= 1 << 20);
+    assert!(adapter.0.pool.take().unwrap().parked.is_none());
 }
 
 /// Readers wait for a commit that leaves only a bound in the file. So one that syncs the start
@@ -605,10 +597,7 @@ fn waiting_commits_numbered() {
     // Its log is large, so that its thread copies nothing meanwhile.
     let adapter = Sqlite::open(place.0.path(), &OpenOptions::new()).unwrap();
     let table = table(&adapter);
-    let stored = || {
-        let (numbers, sequence) = (&adapter.0.journal.numbers, adapter.sequence().unwrap());
-        adapter.0.pool.read(numbers, read_sequence).unwrap() == sequence
-    };
+    let stored = || on_file(&adapter, read_sequence).unwrap() == adapter.sequence().unwrap();
     let put = |bytes: usize| {
         put(&adapter, &table, 1, vec![1; bytes]).unwrap();
         stored()
@@ -660,9 +649,9 @@ fn failures_use_nothing() {
     assert!((0..100).all(|number| put(number).is_err()));
     on_writer("DROP TRIGGER full");
     put(1).unwrap();
-    let (numbers, sequence) = (&adapter.0.journal.numbers, adapter.sequence().unwrap());
-    let stored = adapter.0.pool.read(numbers, read_sequence).unwrap();
-    assert_eq!(stored, sequence, "readers wait for a commit that syncs");
+    let stored = on_file(&adapter, read_sequence).unwrap();
+    let last = adapter.sequence().unwrap();
+    assert_eq!(stored, last, "readers wait for a commit that syncs");
 }
 
 /// Nobody has to ask for the space of a cleared keyspace, and older snapshots keep its rows.

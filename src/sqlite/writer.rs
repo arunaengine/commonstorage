@@ -115,13 +115,13 @@ impl<'a> WriterTurn<'a> {
         let (number, in_file) = match ready {
             Ok(ready) => ready,
             Err(error) => {
-                self.roll_back();
+                self.forget(sequence);
                 return Err(self.journal.pass(error));
             }
         };
         let commit = || run(&self.writer.connection, "COMMIT");
         if let Err(error) = self.journal.numbers.show(number, commit) {
-            self.roll_back();
+            self.forget(sequence);
             return Err(match error.kind() {
                 // The frame that ends the commit is missing in the log, so no recovery finds it.
                 ErrorKind::OutOfSpace | ErrorKind::Locked => error.unapplied(),
@@ -165,6 +165,12 @@ impl<'a> WriterTurn<'a> {
             self.writer.durable = durable;
         }
         Ok(())
+    }
+
+    /// Ends the failed commit `sequence`, whose rows may be in memory already.
+    fn forget(&self, sequence: u64) {
+        (self.journal.recent).part(self.writer.sequence, sequence);
+        self.roll_back();
     }
 
     /// Ends a failed commit, unless SQLite has done so already.

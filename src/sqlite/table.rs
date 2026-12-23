@@ -14,7 +14,7 @@ use crate::buffered::{KeyspaceId, Write};
 use crate::engine::{KeyBounds, Reader, Table};
 use crate::error::{Error, ErrorKind, Result};
 use crate::paged::{Page, PageSource, PagedRows, PagedValue, Pair};
-use crate::read::Rows;
+use crate::read::{Rows, value_size};
 use crate::sqlite::State;
 use crate::sqlite::errors::named_error;
 use crate::sqlite::pool::SqliteSnapshot;
@@ -313,18 +313,15 @@ impl Table for SqliteTable {
     }
 
     fn get(&self, key: &[u8]) -> Result<Option<ByteView>> {
-        let read = |connection: &Connection| self.info.get(connection, key);
-        (self.state.pool).read(&self.state.journal.numbers, read)
+        Reader::get(&self.state.snapshot()?, self, key)
     }
 
     fn contains_key(&self, key: &[u8]) -> Result<bool> {
-        let read = |connection: &Connection| self.info.contains(connection, key);
-        (self.state.pool).read(&self.state.journal.numbers, read)
+        Reader::contains_key(&self.state.snapshot()?, self, key)
     }
 
     fn size_of(&self, key: &[u8]) -> Result<Option<u32>> {
-        let read = |connection: &Connection| self.info.size(connection, key);
-        (self.state.pool).read(&self.state.journal.numbers, read)
+        Reader::size_of(&self.state.snapshot()?, self, key)
     }
 
     fn range(&self, bounds: KeyBounds<'_>) -> Rows {
@@ -369,18 +366,23 @@ impl Reader<SqliteTable> for SqliteSnapshot {
     }
 
     fn get(&self, keyspace: &SqliteTable, key: &[u8]) -> Result<Option<ByteView>> {
-        let table = &keyspace.info;
-        self.read_table(table, None, |connection| table.get(connection, key))
+        self.get_row(&keyspace.info, key)
     }
 
     fn contains_key(&self, keyspace: &SqliteTable, key: &[u8]) -> Result<bool> {
         let table = &keyspace.info;
-        self.read_table(table, false, |connection| table.contains(connection, key))
+        match self.find(table, key) {
+            Some(value) => Ok(value.is_some()),
+            None => self.read_table(table, false, |connection| table.contains(connection, key)),
+        }
     }
 
     fn size_of(&self, keyspace: &SqliteTable, key: &[u8]) -> Result<Option<u32>> {
         let table = &keyspace.info;
-        self.read_table(table, None, |connection| table.size(connection, key))
+        match self.find(table, key) {
+            Some(value) => Ok(value.map(|value| value_size(&value))),
+            None => self.read_table(table, None, |connection| table.size(connection, key)),
+        }
     }
 
     fn range(&self, keyspace: &SqliteTable, bounds: KeyBounds<'_>) -> Rows {
@@ -392,6 +394,20 @@ impl Reader<SqliteTable> for SqliteSnapshot {
     }
 }
 
+impl SqliteSnapshot {
+    /// What the commits after the older state have made of a row, if one of them has written it.
+    fn find(&self, table: &TableInfo, key: &[u8]) -> Option<Option<ByteView>> {
+        self.view.find(self.base(), table.id, key)
+    }
+
+    fn get_row(&self, table: &TableInfo, key: &[u8]) -> Result<Option<ByteView>> {
+        match self.find(table, key) {
+            Some(value) => Ok(value),
+            None => self.read_table(table, None, |connection| table.get(connection, key)),
+        }
+    }
+}
+
 /// A keyspace of a snapshot as a source of pages.
 struct TableRows {
     snapshot: SqliteSnapshot,
@@ -400,14 +416,16 @@ struct TableRows {
 
 impl PageSource for TableRows {
     fn page(&self, bounds: KeyBounds<'_>, reverse: bool, limit: usize) -> Result<Page> {
+        let (snapshot, table) = (&self.snapshot, &self.table);
         let absent = Page::of(Vec::new(), limit);
-        (self.snapshot).read_table(&self.table, absent, |connection| {
-            self.table.page(connection, bounds, reverse, limit)
-        })
+        let page = snapshot.read_table(table, absent, |connection| {
+            table.page(connection, bounds, reverse, limit)
+        })?;
+        let part = (bounds, reverse, limit);
+        Ok((snapshot.view).complete(snapshot.base(), table.id, page, part))
     }
 
     fn value(&self, key: &[u8]) -> Result<Option<ByteView>> {
-        let read = |connection: &Connection| self.table.get(connection, key);
-        self.snapshot.read_table(&self.table, None, read)
+        self.snapshot.get_row(&self.table, key)
     }
 }

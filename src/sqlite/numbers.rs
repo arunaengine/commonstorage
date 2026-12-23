@@ -76,21 +76,10 @@ impl Numbers {
         Copying(self)
     }
 
-    /// The number of the last visible commit, or `None` while only the file can tell it.
-    pub(crate) fn last(&self) -> Option<u64> {
-        // Whoever has seen a row of a commit finds it running here, or its number below.
-        if self.numbered.load(Ordering::Acquire) {
-            return None;
-        }
-        let _turn = self.settled().is_none().then(|| self.wait());
-        Some(self.last.load(Ordering::Acquire))
-    }
-
-    /// Whether a state with this number is certainly still the present one.
-    pub(crate) fn is_last(&self, sequence: u64) -> bool {
-        !self.numbered.load(Ordering::Acquire)
-            && self.quick.load(Ordering::Acquire).is_multiple_of(2)
-            && self.last.load(Ordering::Acquire) == sequence
+    /// The number of the last visible commit. Whoever finds a later one in the file notes it
+    /// before anyone sees its rows, so nobody has seen more.
+    pub(crate) fn last(&self) -> u64 {
+        self.last.load(Ordering::Acquire)
     }
 
     /// Runs `fix`, which fixes a state and may have to do so again, and returns the number of the
@@ -126,10 +115,11 @@ impl Numbers {
         // A commit with a stored number may have become visible before or after the state was
         // fixed. If it is there, the file tells it. A bound says that a quick one came last.
         let stored = stored()?;
-        Ok(match stored.is_multiple_of(COVERED) {
-            true => last,
-            false => stored,
-        })
+        if stored.is_multiple_of(COVERED) {
+            return Ok(last);
+        }
+        self.last.fetch_max(stored, Ordering::AcqRel);
+        Ok(stored)
     }
 
     /// Runs `commit`, which makes the commit with this number visible.
@@ -255,7 +245,7 @@ mod tests {
             NUMBERED as usize,
             "the first commits begin the log"
         );
-        let last = numbers.last().unwrap();
+        let last = numbers.last();
         let mut fixed = 0;
         let fix = || {
             fixed += 1;
@@ -265,7 +255,7 @@ mod tests {
         // The second commit is in the state that was fixed, and the file tells so.
         assert_eq!(numbers.of_state(fix, || Ok(last + 2)).unwrap(), last + 2);
         assert_eq!(fixed, 2);
-        assert_eq!(numbers.last(), Some(last + 2));
+        assert_eq!(numbers.last(), last + 2);
         let mut numbered = || (0..200).take_while(|_| commit()).count();
         assert_eq!(numbered(), NUMBERED as usize - 1);
         let copying = numbers.expect_sync();
@@ -273,8 +263,24 @@ mod tests {
         drop(copying);
         assert_eq!(numbered(), NUMBERED as usize);
         let state = numbers.of_state(|| Ok(()), || panic!("nothing was committed meanwhile"));
-        assert_eq!(state.unwrap(), numbers.last().unwrap());
+        assert_eq!(state.unwrap(), numbers.last());
     }
+
+    /// A commit that a reader finds in the file is the last one for all, although the thread that
+    /// writes it has not noted it yet.
+    #[test]
+    fn found_commit_noted() {
+        let numbers = Numbers::new(1);
+        let (sequence, stored) = (2, true);
+        let commit = || {
+            assert_eq!(numbers.last(), 1);
+            assert_eq!(numbers.of_state(|| Ok(()), || Ok(sequence))?, sequence);
+            assert_eq!(numbers.last(), sequence);
+            Ok(())
+        };
+        numbers.show(Number { sequence, stored }, commit).unwrap();
+    }
+
     /// A reader that quick commits cross again and again keeps them out at last.
     #[test]
     fn crossed_reader_waits() {
@@ -304,6 +310,6 @@ mod tests {
             assert_eq!(state.unwrap(), 1 + STATE_TRIES as u64);
             waiting.unwrap().join().unwrap();
         });
-        assert_eq!(numbers.last(), Some(2 + STATE_TRIES as u64));
+        assert_eq!(numbers.last(), 2 + STATE_TRIES as u64);
     }
 }

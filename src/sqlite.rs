@@ -7,6 +7,7 @@ mod files;
 mod journal;
 mod numbers;
 mod pool;
+mod recent;
 mod table;
 #[cfg(test)]
 mod tests;
@@ -25,7 +26,7 @@ use crate::error::{Error, ErrorKind, Result};
 use crate::sqlite::files::{Files, Role};
 use crate::sqlite::journal::Journal;
 use crate::sqlite::numbers::next_number;
-use crate::sqlite::pool::{Pool, SqliteSnapshot, read_sequence, run};
+use crate::sqlite::pool::{Pool, SqliteSnapshot, Start, read_sequence, run};
 use crate::sqlite::table::{SqliteTable, TableInfo};
 
 /// Older releases can damage a file while one connection writes and another copies the log.
@@ -102,7 +103,11 @@ impl State {
     }
 
     fn snapshot(self: &Arc<Self>) -> Result<SqliteSnapshot> {
-        SqliteSnapshot::begin(self, self.pool.start(&self.journal.numbers)?)
+        SqliteSnapshot::begin(self, self.start()?)
+    }
+
+    fn start(&self) -> Result<Start> {
+        (self.pool).start(|| self.journal.recent.view(&self.journal.numbers))
     }
 
     /// Transactions need not know of it, since none conflicts with it. It takes turns with the
@@ -111,8 +116,9 @@ impl State {
         let _lead = self.commits.lead();
         let mut turn = self.journal.writer()?;
         // It may write many pages, however short the statement is.
-        let (sequence, bytes) = (turn.next(1), usize::MAX);
+        let (last, sequence, bytes) = (turn.sequence(), turn.next(1), usize::MAX);
         turn.commit(Durability::Buffer, sequence, bytes, |connection| {
+            self.journal.recent.part(last, sequence);
             run(connection, table.clear_sql())
         })?;
         drop(turn);
@@ -169,11 +175,7 @@ impl Engine for Sqlite {
     }
 
     fn sequence(&self) -> Result<u64> {
-        let numbers = &self.0.journal.numbers;
-        match numbers.last() {
-            Some(last) => Ok(last),
-            None => self.0.snapshot().map(|snapshot| snapshot.sequence()),
-        }
+        Ok(self.0.journal.numbers.last())
     }
 
     fn raise_sequence(&self, least: u64) -> Result<()> {
@@ -190,7 +192,7 @@ impl Engine for Sqlite {
 
     fn transaction(&self) -> Result<Self::Transaction> {
         // Taken before the commit log is locked, since opening a connection takes a while.
-        let start = self.0.pool.start(&self.0.journal.numbers)?;
+        let start = self.0.start()?;
         Buffered::begin(self, || SqliteSnapshot::begin(&self.0, start))
     }
 
@@ -247,15 +249,17 @@ impl Applier for Sqlite {
 
     fn apply(&self, commits: &mut [Writes<SqliteTable>], durability: Durability) -> Result<u64> {
         let mut turn = self.0.journal.writer()?;
-        let sequence = turn.next(commits.len());
+        let (last, sequence) = (turn.sequence(), turn.next(commits.len()));
         let bytes = commits.iter().map(|writes| writes.bytes).sum();
         turn.commit(durability, sequence, bytes, |connection| {
-            for writes in commits {
+            for writes in &*commits {
                 for rows in (writes.rows).chunk_by(|one, next| one.table == next.table) {
                     let table = &writes.tables[rows[0].table];
                     table.info.write(connection, rows)?;
                 }
             }
+            let crowd = || self.0.pool.has_crowd();
+            (self.0.journal.recent).add((last, sequence), commits, crowd);
             Ok(())
         })?;
         Ok(sequence)

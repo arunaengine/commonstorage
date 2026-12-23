@@ -16,12 +16,16 @@ use crate::error::{Error, ErrorKind, Result};
 use crate::sqlite::errors::{is_lost_sync, named_error};
 use crate::sqlite::numbers::Numbers;
 use crate::sqlite::pool::Pool;
+use crate::sqlite::recent::Recent;
 use crate::sqlite::writer::{WriteConnection, WriterTurn};
 
 /// Bytes of one page in the log with its header.
 const FRAME_BYTES: u64 = 4096 + 24;
 const LOG_BYTES: u64 = 64 << 20;
 const LEAST_BYTES: u64 = 1 << 20;
+/// Bytes of the last commits that stay in memory, unless the log is so small that readers of an
+/// older state would hold it.
+const RECENT_BYTES: u64 = 16 << 20;
 /// Tries to copy the log. The commit in the way of one needs some microseconds.
 const COPY_TRIES: usize = 1_000;
 /// Tries to copy the rest of a full log while all readers show the last commit.
@@ -42,6 +46,7 @@ pub(crate) struct Journal {
     /// Idle readers, which may be in an old state that needs the log.
     readers: Arc<Pool>,
     pub(crate) numbers: Numbers,
+    pub(crate) recent: Recent,
     /// Set by a write or sync with an unknown outcome. Nothing is written after it.
     broken: AtomicBool,
     /// Frames at which the log is to start again from its beginning.
@@ -66,6 +71,11 @@ struct Work {
     due: u32,
     /// Frames from which a commit waits for older snapshots.
     patient: u32,
+    /// The commit and the frames since which new readers show the last commit from the file, so
+    /// that a full log can start again.
+    paused: Option<(u64, u32)>,
+    /// The snapshot that stayed open for so long that this was in vain.
+    vain: u64,
     grown: bool,
     asked: bool,
     stopped: bool,
@@ -94,6 +104,7 @@ impl Journal {
         let writer = WriteConnection::new(writer)?;
         Ok(Self {
             numbers: Numbers::new(writer.sequence()),
+            recent: Recent::new(writer.sequence(), (bytes / 4).min(RECENT_BYTES) as usize),
             file,
             syncing: Mutex::default(),
             copier: Mutex::new(copier),
@@ -190,8 +201,27 @@ impl Journal {
             0
         };
         self.held.store(held, Ordering::Release);
+        if full {
+            self.pause_readers(frames, held);
+        }
         self.ready.store(full && !hindered, Ordering::Release);
         Ok(())
+    }
+
+    /// Only readers of the last commit let a full log start again, so new ones begin there, unless
+    /// the snapshot `held` has been in the way for too long.
+    fn pause_readers(&self, frames: u32, held: u64) {
+        let mut work = lock(&self.work);
+        match work.paused {
+            None if held == 0 || held != work.vain => {
+                work.paused = Some((self.numbers.last(), frames));
+            }
+            Some((since, start)) if (1..since).contains(&held) && frames >= start + self.limit => {
+                (work.paused, work.vain) = (None, held);
+            }
+            _ => {}
+        }
+        self.recent.pause(work.paused.is_some());
     }
 
     /// Lets the commit that has the turn start a full log from its beginning. That takes the
@@ -322,6 +352,8 @@ impl Journal {
         if frames < work.frames {
             work.due = self.limit / 2;
             work.patient = self.limit.saturating_mul(2);
+            (work.paused, work.vain) = (None, 0);
+            self.recent.pause(false);
         }
         work.frames = frames;
         if frames >= work.due {

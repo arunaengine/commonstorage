@@ -151,10 +151,15 @@ their order and answers each of them, as if each had committed alone after the a
 
 ## Snapshots and write log of SQLite
 
-- A snapshot or transaction reads through a connection of its own. If many are open that show the last commit, a further
-  one shares the connection of another, and their reads take turns.
+- The rows of the last commits also stay in memory, up to 16 MiB or a quarter of `journal_bytes`. A connection keeps its
+  state and its cache over them, and a reader takes from memory what was written since. A commit of more than a sixteenth
+  of that does not fit in, and the next readers begin in a new state. So does a `clear`.
+- A snapshot or transaction reads through a connection of its own. If many are open that these rows can complete, a
+  further one shares the connection of another, and their reads take turns. So hundreds of open transactions need few
+  connections, unless large commits come between them.
 - A log that has reached `journal_bytes`, or 64 MiB, starts again from its beginning with the next commit that finds no
-  snapshot from before the last commit. Snapshots that show the last commit do not matter.
+  snapshot from before the last commit. Snapshots that show the last commit do not matter. Until then new readers begin
+  in the state of the last commit.
 - Commits do not wait for snapshots, with one exception. If a log of twice its limit still finds older snapshots at every
   commit, one commit waits for them, for 100 milliseconds at most. If that was in vain, the log has to double before
   another commit waits.
