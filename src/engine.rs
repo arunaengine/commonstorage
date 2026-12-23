@@ -34,6 +34,9 @@ pub(crate) trait Engine: Clone + Send + Sync + 'static {
     fn batch(&self) -> Result<Self::Batch>;
     fn transaction(&self) -> Result<Self::Transaction>;
     fn sync(&self, durability: Durability) -> Result<()>;
+    /// Syncs what was committed and ends the database for all its handles, also when the sync
+    /// fails. The caller has the lead. Whoever comes later gets an error.
+    fn close(&self) -> Result<()>;
     /// Whether the database has refused writes by itself, as far as it tells without a call.
     fn is_refused(&self) -> bool {
         false

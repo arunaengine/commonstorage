@@ -13,6 +13,8 @@ mod error;
 pub mod export;
 #[cfg(feature = "fjall")]
 mod fjall;
+#[cfg(any(feature = "fjall", feature = "sqlite"))]
+mod gate;
 mod group;
 #[cfg(feature = "tools")]
 mod hash;
