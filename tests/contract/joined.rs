@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Transactions that one caller commits together, as if each committed after the one before.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use commonstorage::{
-    Database, Durability, Error, ErrorKind, Failure, Keyspace, Readable, Result, WriteTransaction,
+    ByteView, Database, Durability, Error, ErrorKind, Failure, Keyspace, OpenOptions, Readable,
+    Result, WriteTransaction,
 };
 
-use crate::support::{Place, collect, keys, rows, text};
+use crate::durability::{newest_log, tear_log, written_bytes};
+use crate::support::{Numbers, Place, collect, keys, rows, text};
 
 const LOST: Option<ErrorKind> = Some(ErrorKind::Conflict);
 
@@ -403,4 +407,199 @@ pub fn joined_causes_conflicts(place: &Place) {
     let answers = open.map(WriteTransaction::commit);
     assert_eq!(kinds(&answers), [LOST, LOST, None]);
     assert_eq!(join(&database, later.into()), [LOST, None]);
+}
+
+/// Joined and single commits of several threads change the same counter, and none is lost.
+pub fn counters_beside_commits(place: &Place) {
+    const ROUNDS: u64 = 40;
+    let database = place.open();
+    let table = rows(&database, "rows");
+    let accepted = AtomicU64::new(0);
+    std::thread::scope(|scope| {
+        for thread in 0..2 {
+            let (database, table, accepted) = (&database, &table, &accepted);
+            scope.spawn(move || {
+                for round in 0..ROUNDS {
+                    let members = (0..5).map(|number| {
+                        let own = format!("{thread} {round} {number}");
+                        member(database, table, "shared", &own)
+                    });
+                    let mut members: Vec<_> = members.collect();
+                    members[3].insert(table, "shared", "row");
+                    let prepare =
+                        |_: usize, view: &WriteTransaction, member: &mut WriteTransaction| {
+                            add(view, table, member, 1);
+                            Ok(())
+                        };
+                    let answers = database.commit_joined(members, Durability::Buffer, prepare);
+                    let count = answers.iter().filter(|answer| answer.is_ok()).count();
+                    accepted.fetch_add(count as u64, Ordering::Relaxed);
+                }
+            });
+            scope.spawn(move || {
+                for _ in 0..ROUNDS {
+                    let raise = |value: Option<&ByteView>| {
+                        let stored = text(value.cloned());
+                        let stored: u64 = stored.map_or(0, |stored| stored.parse().unwrap());
+                        Some((stored + 1).to_string().into())
+                    };
+                    table.update_fetch("count", raise).unwrap();
+                }
+            });
+        }
+    });
+    let accepted = accepted.into_inner();
+    assert!(accepted > 0);
+    let expected = (accepted + 2 * ROUNDS) as i64;
+    assert_eq!(count(&database.snapshot(), &table), expected);
+    // The counter and the shared row come on top.
+    assert_eq!(table.iter().count() as u64, accepted + 2);
+}
+
+/// The same transactions give the same answers and rows, whether they are joined or committed
+/// one after another.
+pub fn joined_matches_single(place: &Place) {
+    const KEYS: u64 = 24;
+    let mut numbers = Numbers::new(20_261_223);
+    let joined = place.open();
+    let folder = place.folder().with_file_name("single");
+    let single = place.open_at(&folder, OpenOptions::new()).unwrap();
+    let sides = [&joined, &single];
+    let tables = sides.map(|side| ["left", "right"].map(|name| rows(side, name)));
+    // Both sides open the same transactions, and some stay open for a later round.
+    let mut waiting: Vec<[WriteTransaction; 2]> = Vec::new();
+    let mut found = [0; 3];
+    for round in 0..150_u64 {
+        for _ in 0..numbers.below(12) {
+            let mut pair = sides.map(|side| side.transaction().unwrap());
+            for _ in 0..numbers.below(6) {
+                let (step, table) = (numbers.below(7), numbers.below(2) as usize);
+                let [key, end] = [(), ()].map(|()| [numbers.below(KEYS) as u8]);
+                let value = numbers.below(1 << 40).to_string();
+                let mut seen = Vec::new();
+                for (transaction, tables) in pair.iter_mut().zip(&tables) {
+                    let table = &tables[table];
+                    match step {
+                        0 => seen.push(format!("{:?}", transaction.get(table, key).unwrap())),
+                        1 => seen.push(format!("{:?}", transaction.size_of(table, key).unwrap())),
+                        2 => {
+                            let range = transaction.range(table, key..end);
+                            seen.push(format!("{:?}", collect(range)));
+                        }
+                        3 => transaction.remove(table, key),
+                        _ => transaction.insert(table, key, value.as_str()),
+                    }
+                }
+                assert!(seen.windows(2).all(|pair| pair[0] == pair[1]));
+            }
+            waiting.push(pair);
+        }
+        if numbers.below(4) == 0 {
+            let key = [numbers.below(KEYS) as u8];
+            for tables in &tables {
+                tables[0].insert(key, "plain").unwrap();
+            }
+        }
+        let kept = numbers.below(waiting.len() as u64 + 1) as usize / 3;
+        let taken = waiting.len() - kept;
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        for [one, other] in waiting.drain(..taken) {
+            left.push(one);
+            right.push(other);
+        }
+        let steps: Vec<_> = (0..taken).map(|_| numbers.below(1_000)).collect();
+        let prepare = |place: usize, view: &WriteTransaction, member: &mut WriteTransaction| {
+            adjust(steps[place], view, &tables[0], member)
+        };
+        let left = kinds(&joined.commit_joined(left, Durability::Buffer, prepare));
+        for (place, mut member) in right.into_iter().enumerate() {
+            let adjusted = adjust(steps[place], &single.snapshot(), &tables[1], &mut member);
+            let refused = adjusted.is_err();
+            let answer = kinds(&[adjusted.and_then(|()| member.commit())])[0];
+            // Alone, it is checked for a conflict only after it was not refused.
+            assert!(left[place] == answer || (refused && left[place] == LOST));
+            let kind = match left[place] {
+                None => 0,
+                LOST => 1,
+                _ => 2,
+            };
+            found[kind] += 1;
+        }
+        for (one, other) in tables[0].iter().zip(&tables[1]) {
+            assert_eq!(collect(one.iter()), collect(other.iter()), "round {round}");
+        }
+    }
+    assert!(found.iter().all(|count| *count > 30), "{found:?}");
+}
+
+/// Adds rows that depend on the state which the member commits on, or refuses it.
+fn adjust(
+    step: u64,
+    view: &impl Readable,
+    tables: &[Keyspace; 2],
+    member: &mut WriteTransaction,
+) -> Result<()> {
+    let sum = count(view, &tables[1]);
+    if step.is_multiple_of(9) {
+        return Err(injected());
+    }
+    add(view, &tables[1], member, step as i64 % 40 - 15);
+    let key = [(step % 24) as u8];
+    let next = match step % 3 {
+        0 => view.range(&tables[0], key..).next(),
+        1 => view.range(&tables[0], ..key).next_back(),
+        _ => view.first_key_value(&tables[0]),
+    };
+    if let Some(next) = next {
+        let (key, value) = next.into_inner()?;
+        match value.len() > 8 {
+            true => member.insert(&tables[0], key, sum.to_string()),
+            false => member.remove(&tables[0], key),
+        }
+    }
+    Ok(())
+}
+
+/// A joined commit is there as a whole or not at all, wherever the log ends after a crash.
+pub fn torn_joined_whole(place: &Place) {
+    const COMMITS: usize = 12;
+    const MEMBERS: usize = 30;
+    let database = place.open();
+    let (left, right) = (rows(&database, "left"), rows(&database, "right"));
+    for commit in 0..COMMITS {
+        let members = (0..MEMBERS).map(|number| {
+            let mut transaction = database.transaction().unwrap();
+            let key = ((commit * MEMBERS + number) as u64).to_be_bytes();
+            transaction.insert(&left, key, vec![b'l'; 300]);
+            transaction.insert(&right, key, vec![b'r'; 300]);
+            transaction
+        });
+        let prepare = |_: usize, view: &WriteTransaction, member: &mut WriteTransaction| {
+            add(view, &left, member, 1);
+            Ok(())
+        };
+        let answers = database.commit_joined(members.collect(), Durability::Buffer, prepare);
+        assert_eq!(kinds(&answers), [None; MEMBERS]);
+    }
+    let log = std::fs::read(newest_log(&place.folder())).expect("readable log");
+    let written = written_bytes(&log);
+    let mut found = Vec::new();
+    for cut in [0, 1, 700, 9_000, written / 7, written / 3, written / 2] {
+        let copy = place.crashed_copy(&format!("cut {cut}"));
+        tear_log(&newest_log(&copy), cut);
+        let survivor = place.open_at(&copy, OpenOptions::new()).unwrap();
+        let (left, right) = (rows(&survivor, "left"), rows(&survivor, "right"));
+        let stored = count(&survivor.snapshot(), &left) as usize;
+        assert_eq!(stored % MEMBERS, 0, "{cut} bytes lost");
+        let expected: Vec<_> = (0..stored as u64).map(u64::to_be_bytes).collect();
+        for table in [&left, &right] {
+            let mut keys = keys(table.iter());
+            keys.retain(|key| key != b"count");
+            assert_eq!(keys, expected, "{cut} bytes lost");
+        }
+        found.push(stored);
+    }
+    assert_eq!(found[0], COMMITS * MEMBERS);
+    assert!(found[1] < found[0] && found[6] < found[1], "{found:?}");
+    assert!(found.is_sorted_by(|more, less| more >= less), "{found:?}");
 }
