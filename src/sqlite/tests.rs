@@ -1227,6 +1227,25 @@ fn close_awaits_reads() {
     assert_eq!(refused.kind(), ErrorKind::Closed);
 }
 
+/// The thread of the log owns no reader while it lets them go on. The database would end with the
+/// last one, and that waits for this thread.
+#[test]
+fn renewal_owns_nothing() {
+    let place = Place::new();
+    let adapter = place.adapter();
+    let pool = Arc::clone(&adapter.0.pool);
+    let state = Arc::downgrade(&adapter.0);
+    let snapshot = adapter.snapshot().unwrap();
+    let (left_tx, left) = mpsc::channel();
+    let hook = move || {
+        drop((snapshot, adapter));
+        left_tx.send(state.strong_count()).unwrap();
+    };
+    PAUSE.set(Some(("renewing", Box::new(hook))));
+    pool.renew(0);
+    assert_eq!(left.try_recv().unwrap(), 0);
+}
+
 /// SQLite ends the transaction of a snapshot after some errors. Later rows must not appear.
 #[test]
 fn ended_snapshot_fails() {

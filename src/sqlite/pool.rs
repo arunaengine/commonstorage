@@ -37,7 +37,7 @@ pub(crate) struct SqliteSnapshot {
 /// A read transaction on a connection of its own.
 pub(crate) struct Pin {
     state: Arc<State>,
-    connection: Mutex<Option<ReadConnection>>,
+    connection: Arc<PinnedConnection>,
     /// What the tables have in the state of the connection.
     base: Base,
     /// The number of its first snapshot. Those that share it are later.
@@ -77,7 +77,7 @@ impl SqliteSnapshot {
         };
         let pin = Arc::new(Pin {
             state: Arc::clone(state),
-            connection: Mutex::new(Some(connection)),
+            connection: Arc::new(Mutex::new(Some(connection))),
             base,
             sequence: view.sequence,
         });
@@ -142,9 +142,8 @@ impl Pin {
 
     /// Begins its state again, while nobody writes and no row was moved that its snapshots do not
     /// show. If the log is copied as a whole by now, it needs only the database file then.
-    fn renew(&self) {
-        let connection = self.connection.lock();
-        let mut connection = connection.unwrap_or_else(PoisonError::into_inner);
+    fn renew(connection: &PinnedConnection) {
+        let mut connection = lock(connection);
         let failed = |open: &ReadConnection| !open.is_autocommit() && fix_state(open).is_err();
         if connection.as_ref().is_some_and(failed) {
             // It could show later rows from now on, so its reads have to fail.
@@ -206,8 +205,11 @@ impl std::ops::Deref for ReadConnection {
     }
 }
 
+/// Gone after a close.
+type PinnedConnection = Mutex<Option<ReadConnection>>;
+
 /// Open connections by the number of their first snapshot and their place in memory.
-type Pins = BTreeMap<(u64, usize), Weak<Pin>>;
+type Pins = BTreeMap<(u64, usize), (Weak<Pin>, Arc<PinnedConnection>)>;
 
 #[derive(Default)]
 struct Idle {
@@ -294,7 +296,7 @@ impl Pool {
             let part = lock(&part.0);
             open += part.len();
             // One of them may end here, which takes the lock of its part.
-            let pins: Vec<_> = part.values().filter_map(Weak::upgrade).collect();
+            let pins: Vec<_> = part.values().filter_map(|(pin, _)| pin.upgrade()).collect();
             drop(part);
             fitting.extend(pins.into_iter().filter(|pin| view.completes(pin.base)));
         }
@@ -338,7 +340,8 @@ impl Pool {
     fn enter(&self, pin: &Arc<Pin>) {
         let place = Arc::as_ptr(pin).addr();
         let pins = &mut self.part(place);
-        pins.insert((pin.sequence, place), Arc::downgrade(pin));
+        let open = (Arc::downgrade(pin), Arc::clone(&pin.connection));
+        pins.insert((pin.sequence, place), open);
     }
 
     fn leave(&self, pin: &Pin) {
@@ -365,13 +368,16 @@ impl Pool {
     pub(crate) fn renew(&self, least: u64) {
         for part in &self.open {
             let part = lock(&part.0);
-            let pins = part
-                .range((least, 0)..)
-                .filter_map(|(_, pin)| pin.upgrade());
-            // One of them may end here, which takes the lock of its part.
-            let pins: Vec<_> = pins.collect();
+            // The thread of the log comes here too. The database could end with a snapshot that
+            // it holds, and that waits for this thread.
+            let open = part.range((least, 0)..);
+            let open: Vec<_> = open.map(|(_, (_, held))| Arc::clone(held)).collect();
             drop(part);
-            pins.iter().for_each(|pin| pin.renew());
+            #[cfg(test)]
+            if !open.is_empty() {
+                pause("renewing");
+            }
+            open.iter().for_each(|connection| Pin::renew(connection));
         }
     }
 
@@ -384,7 +390,9 @@ impl Pool {
         self.closed.store(true, Ordering::SeqCst);
         self.idle().for_each(|mut idle| idle.connections.clear());
         for part in &self.open {
-            let pins: Vec<_> = lock(&part.0).values().filter_map(Weak::upgrade).collect();
+            let part = lock(&part.0);
+            let pins: Vec<_> = part.values().filter_map(|(pin, _)| pin.upgrade()).collect();
+            drop(part);
             pins.iter().for_each(|pin| drop(pin.take()));
         }
         // Whoever has one in hand finds the note above soon.
