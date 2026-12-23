@@ -1,0 +1,406 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Transactions that one caller commits together, as if each committed after the one before.
+
+use commonstorage::{
+    Database, Durability, Error, ErrorKind, Failure, Keyspace, Readable, Result, WriteTransaction,
+};
+
+use crate::support::{Place, collect, keys, rows, text};
+
+const LOST: Option<ErrorKind> = Some(ErrorKind::Conflict);
+
+/// A transaction that writes `own` after it has read `read`, unless that is empty.
+fn member(database: &Database, table: &Keyspace, read: &str, own: &str) -> WriteTransaction {
+    let mut transaction = database.transaction().unwrap();
+    if !read.is_empty() {
+        transaction.get(table, read).unwrap();
+    }
+    transaction.insert(table, own, own);
+    transaction
+}
+
+/// Joins the transactions as they are.
+fn join(database: &Database, members: Vec<WriteTransaction>) -> Vec<Option<ErrorKind>> {
+    kinds(&database.commit_joined(members, Durability::Buffer, |_, _, _| Ok(())))
+}
+
+/// The error of each refused member, or `None` where it was accepted.
+fn kinds(answers: &[Result<()>]) -> Vec<Option<ErrorKind>> {
+    let kind = |answer: &Result<()>| answer.as_ref().err().map(Error::kind);
+    answers.iter().map(kind).collect()
+}
+
+fn count(view: &impl Readable, table: &Keyspace) -> i64 {
+    let stored = text(view.get(table, "count").unwrap());
+    stored.map_or(0, |stored| stored.parse().unwrap())
+}
+
+/// Adds to the counter that `view` shows, which never falls below zero.
+fn add(view: &impl Readable, table: &Keyspace, member: &mut WriteTransaction, change: i64) {
+    let sum = (count(view, table) + change).max(0);
+    member.insert(table, "count", sum.to_string());
+}
+
+fn injected() -> Error {
+    Error::from(std::io::Error::other("injected by the test"))
+}
+
+/// Whoever has read a counter loses to an earlier member that changes it, also if only
+/// `prepare` does so. Those that never read it add up in their order.
+pub fn counters_add_up(place: &Place) {
+    let database = place.open();
+    let (table, counters) = (rows(&database, "rows"), rows(&database, "counters"));
+    let begin = |own: &str, reads: bool| {
+        let transaction = member(&database, &table, "", own);
+        if reads {
+            assert_eq!(count(&transaction, &counters), 0);
+        }
+        transaction
+    };
+    let members = ["a", "b", "c", "d", "e"];
+    let members = members.map(|own| begin(own, own == "b")).into();
+    // With the changes in another order, or as one sum, the end would be another one.
+    let changes = [-3, 100, 5, -9, 4];
+    let mut seen = Vec::new();
+    let prepare = |place: usize, view: &WriteTransaction, member: &mut WriteTransaction| {
+        seen.push((place, count(view, &counters)));
+        add(view, &counters, member, changes[place]);
+        Ok(())
+    };
+    let answers = database.commit_joined(members, Durability::Buffer, prepare);
+    assert_eq!(kinds(&answers), [None, LOST, None, None, None]);
+    assert_eq!(seen, [(0, 0), (2, 0), (3, 5), (4, 0)]);
+    assert_eq!(count(&database.snapshot(), &counters), 4);
+    assert_eq!(keys(table.iter()), [b"a", b"c", b"d", b"e"]);
+}
+
+/// A member may have no writes of its own and get all its rows from `prepare`.
+pub fn empty_members_prepared(place: &Place) {
+    let database = place.open();
+    let table = rows(&database, "rows");
+    let empty = |read: &str| {
+        let transaction = database.transaction().unwrap();
+        transaction.contains_key(&table, read).unwrap();
+        transaction
+    };
+    let members = vec![empty("free"), empty("free"), empty("count")];
+    let prepare = |_: usize, view: &WriteTransaction, member: &mut WriteTransaction| {
+        add(view, &table, member, 1);
+        Ok(())
+    };
+    let answers = database.commit_joined(members, Durability::Buffer, prepare);
+    assert_eq!(kinds(&answers), [None, None, LOST]);
+    assert_eq!(count(&database.snapshot(), &table), 2);
+    // Without any write there is no commit.
+    let (syncs, sequence) = (database.sync_count(), database.sequence().unwrap());
+    for members in [Vec::new(), vec![empty("free"), empty("count")]] {
+        let expected = vec![None; members.len()];
+        let answers = database.commit_joined(members, Durability::SyncAll, |_, _, _| Ok(()));
+        assert_eq!(kinds(&answers), expected);
+    }
+    assert_eq!(database.sync_count(), syncs);
+    assert_eq!(database.sequence().unwrap(), sequence);
+}
+
+/// A member loses to an earlier commit and to an accepted member before it. One that was
+/// refused leaves nothing behind that another could meet.
+pub fn refused_leave_nothing(place: &Place) {
+    let database = place.open();
+    let table = rows(&database, "rows");
+    let late = member(&database, &table, "changed", "late");
+    table.insert("changed", "row").unwrap();
+    let ranged = |start: &str, end: &str, own: &str| {
+        let mut transaction = database.transaction().unwrap();
+        assert_eq!(transaction.range(&table, start..end).count(), 0);
+        transaction.insert(&table, own, own);
+        transaction
+    };
+    let members = vec![
+        member(&database, &table, "b", "a"),
+        late,
+        member(&database, &table, "a", "b"),
+        member(&database, &table, "", "wrong"),
+        member(&database, &table, "", "unwanted"),
+        member(&database, &table, "late", "c"),
+        member(&database, &table, "b", "d"),
+        member(&database, &table, "extra 3", "e"),
+        ranged("a", "b", "f"),
+        ranged("x", "z", "g"),
+        ranged("d", "dd", "x"),
+        ranged("u", "w", "y"),
+        ranged("extra", "f", "z"),
+    ];
+    let prepare = |place: usize, view: &WriteTransaction, member: &mut WriteTransaction| {
+        assert!(!view.contains_key(&table, "late").unwrap());
+        assert_eq!(view.prefix(&table, "extra").count(), usize::from(place > 0));
+        match place {
+            0 => member.insert(&table, "extra 0", "row"),
+            3 => {
+                member.insert(&table, "extra 3", "row");
+                member.insert(&table, "", "a key that no row can have");
+            }
+            4 => {
+                member.insert(&table, "extra 4", "row");
+                return Err(injected());
+            }
+            _ => {}
+        }
+        Ok(())
+    };
+    let answers = database.commit_joined(members, Durability::Buffer, prepare);
+    let (wrong, unwanted) = (Some(ErrorKind::Invalid), Some(ErrorKind::Io));
+    let expected = [
+        None, LOST, LOST, wrong, unwanted, None, None, None, LOST, None, LOST, None, LOST,
+    ];
+    assert_eq!(kinds(&answers), expected);
+    let mut refused = answers.iter().filter_map(|answer| answer.as_ref().err());
+    assert!(refused.all(Error::is_unapplied));
+    let expected = ["a", "c", "changed", "d", "e", "extra 0", "g", "y"];
+    assert_eq!(keys(table.iter()), expected.map(|key| key.as_bytes()));
+    assert!(!database.is_refused());
+}
+
+/// `prepare` reads the rows that the earlier members leave, and not those of its own member.
+pub fn view_shows_earlier(place: &Place) {
+    let database = place.open();
+    let table = rows(&database, "rows");
+    for key in ["a", "c", "e", "g"] {
+        table.insert(key, "stored").unwrap();
+    }
+    let changes: [&[(&str, Option<&str>)]; 3] = [
+        &[("b", Some("first")), ("c", Some("first")), ("e", None)],
+        &[("a", None), ("b", None), ("e", Some("second"))],
+        &[("own", Some("third"))],
+    ];
+    let members = changes.map(|changes| {
+        let mut transaction = database.transaction().unwrap();
+        for (key, value) in changes {
+            match value {
+                Some(value) => transaction.insert(&table, *key, *value),
+                None => transaction.remove(&table, *key),
+            }
+        }
+        transaction
+    });
+    // Each `prepare` writes its place to the key `f`.
+    let states: [&[(&str, &str)]; 3] = [
+        &[
+            ("a", "stored"),
+            ("c", "stored"),
+            ("e", "stored"),
+            ("g", "stored"),
+        ],
+        &[
+            ("a", "stored"),
+            ("b", "first"),
+            ("c", "first"),
+            ("f", "0"),
+            ("g", "stored"),
+        ],
+        &[("c", "first"), ("e", "second"), ("f", "1"), ("g", "stored")],
+    ];
+    let prepare = |place: usize, view: &WriteTransaction, member: &mut WriteTransaction| {
+        let expected: Vec<_> = (states[place].iter())
+            .map(|(key, value)| (key.as_bytes().to_vec(), value.as_bytes().to_vec()))
+            .collect();
+        assert_eq!(collect(view.iter(&table)), expected);
+        let mut backward = keys(view.iter(&table).rev());
+        backward.reverse();
+        assert!(backward.iter().eq(expected.iter().map(|(key, _)| key)));
+        assert_eq!(collect(view.range(&table, "b"..="f")), {
+            let inner = |(key, _): &&(Vec<u8>, Vec<u8>)| (&b"b"[..]..=b"f").contains(&&**key);
+            expected.iter().filter(inner).cloned().collect::<Vec<_>>()
+        });
+        let mut both = view.iter(&table);
+        let ends = [both.next(), both.next_back()].map(|row| row.unwrap().key().unwrap().to_vec());
+        assert_eq!(ends[0], expected[0].0);
+        assert_eq!(ends[1], b"g");
+        assert_eq!(both.count(), expected.len() - 2);
+        for key in ["a", "b", "c", "e", "f", "own"] {
+            let row = states[place].iter().find(|(stored, _)| *stored == key);
+            let value = row.map(|(_, value)| *value);
+            let stored = text(view.get(&table, key).unwrap());
+            assert_eq!(stored.as_deref(), value);
+            assert_eq!(view.contains_key(&table, key).unwrap(), value.is_some());
+            let size = view.size_of(&table, key).unwrap();
+            assert_eq!(size, value.map(|value| value.len() as u32));
+        }
+        member.insert(&table, "f", place.to_string());
+        Ok(())
+    };
+    let answers = database.commit_joined(members.into(), Durability::Buffer, prepare);
+    assert_eq!(kinds(&answers), [None; 3]);
+    assert_eq!(
+        keys(table.iter()),
+        ["c", "e", "f", "g", "own"].map(str::as_bytes)
+    );
+    assert_eq!(text(table.get("f").unwrap()).as_deref(), Some("2"));
+}
+
+/// What `prepare` reads through the member itself counts as read by it.
+pub fn late_reads_conflict(place: &Place) {
+    let database = place.open();
+    let table = rows(&database, "rows");
+    let members = ["a", "b", "c"].map(|own| member(&database, &table, "", own));
+    table.insert("changed", "row").unwrap();
+    let prepare = |place: usize, _: &WriteTransaction, member: &mut WriteTransaction| {
+        // The member still sees the state it began with.
+        let read = ["free", "changed", "a"][place];
+        assert_eq!(member.get(&table, read).unwrap(), None);
+        Ok(())
+    };
+    let answers = database.commit_joined(members.into(), Durability::Buffer, prepare);
+    assert_eq!(kinds(&answers), [None, LOST, LOST]);
+    assert_eq!(keys(table.iter()), ["a", "changed"].map(str::as_bytes));
+}
+
+/// Members that cannot commit alone cannot do so here, and the others do not notice.
+pub fn wrong_members_fail(place: &Place) {
+    let database = place.open();
+    let table = rows(&database, "rows");
+    let other = Database::memory();
+    let foreign = rows(&other, "rows");
+    let mut long = member(&database, &table, "", "long");
+    long.remove(&table, vec![b'k'; 65_536]);
+    let mut mixed = member(&database, &table, "", "mixed");
+    mixed.insert(&foreign, "key", "row");
+    let members = vec![
+        member(&database, &table, "", "good"),
+        long,
+        member(&other, &foreign, "", "foreign"),
+        mixed,
+        member(&database, &table, "", "swapped"),
+        member(&database, &table, "", "last"),
+    ];
+    let mut prepared = Vec::new();
+    let prepare = |place: usize, _: &WriteTransaction, own: &mut WriteTransaction| {
+        prepared.push(place);
+        if place == 4 {
+            *own = member(&other, &foreign, "", "foreign");
+        }
+        Ok(())
+    };
+    let wrong = Some(ErrorKind::Invalid);
+    let answers = database.commit_joined(members, Durability::Buffer, prepare);
+    assert_eq!(kinds(&answers), [None, wrong, wrong, wrong, wrong, None]);
+    assert_eq!(prepared, [0, 4, 5]);
+    assert_eq!(keys(table.iter()), ["good", "last"].map(str::as_bytes));
+    assert_eq!(foreign.iter().count(), 0);
+}
+
+/// However many members there are and however large they are, they are one commit. The last
+/// write to a key wins.
+pub fn members_share_commit(place: &Place) {
+    const MEMBERS: usize = 200;
+    let database = place.open();
+    let table = rows(&database, "rows");
+    for sizes in [vec![100_000; MEMBERS], vec![20_000_000]] {
+        let before = database.snapshot();
+        let (syncs, stored) = (database.sync_count(), before.iter(&table).count());
+        let member = |(number, size): (usize, &usize)| {
+            let mut transaction = database.transaction().unwrap();
+            assert_eq!(transaction.write_bytes(), 0);
+            transaction.insert(&table, "last", number.to_string());
+            transaction.insert(&table, format!("{size} {number}"), vec![7; *size]);
+            assert!(transaction.write_bytes() > *size);
+            transaction
+        };
+        let count = sizes.len();
+        let members = sizes.iter().enumerate().map(member).collect();
+        let answers = database.commit_joined(members, Durability::SyncAll, |_, _, _| Ok(()));
+        assert_eq!(kinds(&answers), vec![None; count]);
+        assert_eq!(database.sync_count(), syncs + 1);
+        assert!(database.sequence().unwrap() > before.sequence());
+        let last = text(table.get("last").unwrap()).unwrap();
+        assert_eq!(last, (count - 1).to_string());
+        assert_eq!(table.prefix(sizes[0].to_string()).count(), count);
+        assert_eq!(before.iter(&table).count(), stored);
+    }
+}
+
+/// The commit is as durable as the strongest of those that ask for it.
+pub fn strongest_durability_counts(place: &Place) {
+    let database = place.open();
+    let table = rows(&database, "rows");
+    let (weak, strong) = (Durability::Buffer, Durability::SyncAll);
+    for (asked, own) in [(weak, weak), (weak, strong), (strong, weak)] {
+        let member = member(&database, &table, "", "key").durability(own);
+        let before = database.sync_count();
+        let answers = database.commit_joined(vec![member], asked, |_, _, _| Ok(()));
+        assert_eq!(kinds(&answers), [None]);
+        let synced = database.sync_count() - before;
+        assert_eq!(synced, u64::from(asked == strong || own == strong));
+        // It has nothing left to do after a strong one.
+        database.sync(strong).unwrap();
+        assert_eq!(database.sync_count(), before + 1);
+    }
+}
+
+fn three_members(database: &Database, table: &Keyspace) -> Vec<WriteTransaction> {
+    vec![
+        member(database, table, "", "a"),
+        member(database, table, "a", "b"),
+        member(database, table, "b", "c"),
+    ]
+}
+
+/// A disk without space for all of them takes none, also if one alone would fit.
+pub fn full_disk_undone(place: &Place) {
+    let database = place.open();
+    let table = rows(&database, "rows");
+    let sequence = database.sequence().unwrap();
+    let full = Error::new(ErrorKind::OutOfSpace, "injected by the test");
+    database.fail_next(Failure::Unapplied, full);
+    let members = three_members(&database, &table);
+    let answers = database.commit_joined(members, Durability::Buffer, |_, _, _| Ok(()));
+    let full = Some(ErrorKind::OutOfSpace);
+    assert_eq!(kinds(&answers), [full, LOST, full]);
+    let mut errors = answers.into_iter().map(Result::unwrap_err);
+    assert!(errors.all(|error| error.is_unapplied()));
+    assert_eq!(table.iter().count(), 0);
+    assert_eq!(database.sequence().unwrap(), sequence);
+    assert!(!database.is_refused());
+    let members = three_members(&database, &table);
+    assert_eq!(join(&database, members), [None, LOST, None]);
+}
+
+/// If nobody knows whether the commit is there, every accepted member hears so.
+pub fn unknown_outcome_shared(place: &Place) {
+    let database = place.open();
+    let table = rows(&database, "rows");
+    database.fail_next(Failure::AfterChange, injected());
+    let members = three_members(&database, &table);
+    let answers = database.commit_joined(members, Durability::Buffer, |_, _, _| Ok(()));
+    let unknown = Some(ErrorKind::Io);
+    assert_eq!(kinds(&answers), [unknown, LOST, unknown]);
+    for answer in [&answers[0], &answers[2]] {
+        assert!(!answer.as_ref().unwrap_err().is_unapplied());
+    }
+    assert!(database.is_refused());
+    // No other try helps now, so nobody hears of a conflict.
+    let members = three_members(&database, &table);
+    let prepare = |_: usize, _: &WriteTransaction, _: &mut WriteTransaction| {
+        panic!("nothing can be committed any more")
+    };
+    let answers = database.commit_joined(members, Durability::Buffer, prepare);
+    assert_eq!(kinds(&answers), [Some(ErrorKind::Refused); 3]);
+}
+
+/// A transaction that stays open notices every row of a joined commit, also those that only
+/// `prepare` wrote. So does one that commits together with others later.
+pub fn joined_causes_conflicts(place: &Place) {
+    let database = place.open();
+    let table = rows(&database, "rows");
+    let open = ["a", "count", "free"].map(|read| member(&database, &table, read, "late"));
+    let later = ["count", "free"].map(|read| member(&database, &table, read, "later"));
+    let prepare = |_: usize, view: &WriteTransaction, member: &mut WriteTransaction| {
+        add(view, &table, member, 1);
+        Ok(())
+    };
+    let members = vec![member(&database, &table, "", "a")];
+    let answers = database.commit_joined(members, Durability::Buffer, prepare);
+    assert_eq!(kinds(&answers), [None]);
+    let answers = open.map(WriteTransaction::commit);
+    assert_eq!(kinds(&answers), [LOST, LOST, None]);
+    assert_eq!(join(&database, later.into()), [LOST, None]);
+}

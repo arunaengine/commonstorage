@@ -7,6 +7,7 @@ mod conflicts;
 mod durability;
 mod failures;
 mod groups;
+mod joined;
 mod keyspaces;
 mod order;
 mod snapshots;
@@ -118,6 +119,17 @@ contract! {
         groups::panic_frees_waiters,
         groups::panic_before_turn,
         groups::sums_never_change,
+        joined::counters_add_up,
+        joined::empty_members_prepared,
+        joined::refused_leave_nothing,
+        joined::view_shows_earlier,
+        joined::late_reads_conflict,
+        joined::wrong_members_fail,
+        joined::members_share_commit,
+        joined::strongest_durability_counts,
+        joined::full_disk_undone,
+        joined::unknown_outcome_shared,
+        joined::joined_causes_conflicts,
         failures::failed_commit_refuses,
         failures::failed_sync_refuses,
         failures::invalid_rows_fail,
