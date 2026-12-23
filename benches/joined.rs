@@ -2,7 +2,8 @@
 //! Measures documents of 20 rows in several keyspaces: each in a commit of its own, and many in
 //! one joined commit. Words on the command line choose cases, such as `sqlite` or `beside`.
 //! `ROUNDS` sets the rounds, `DOCUMENTS` those of one round, `MEMBERS` those of one commit, and
-//! `KEYSPACES` over how many keyspaces the rows of a document are spread.
+//! `KEYSPACES` over how many keyspaces the rows of a document are spread. `SMALL_ROWS=1` gives
+//! that hint for them.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -81,7 +82,8 @@ impl Store {
     fn open(kind: DatabaseKind, folder: &std::path::Path, keyspaces: u64) -> Self {
         let database = Database::open(kind, folder, OpenOptions::new()).unwrap();
         let open = |name: String| {
-            let options = KeyspaceOptions::default().small_rows(true);
+            let small = std::env::var("SMALL_ROWS").is_ok_and(|small| small == "1");
+            let options = KeyspaceOptions::default().small_rows(small);
             database.keyspace(&name, options).unwrap()
         };
         let tables = (0..keyspaces).map(|number| open(format!("rows {number}")));
