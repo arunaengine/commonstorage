@@ -732,6 +732,43 @@ fn clear_seen_whole() {
     assert!([(before, 50), (before + 1, 0)].contains(&seen), "{seen:?}");
 }
 
+/// The file has a change whose log then turns out to be broken. Readers in the older state of the
+/// file and in the present one agree about it: they see a clear, and no commit that has failed.
+#[test]
+fn broken_changes_agree() {
+    type Change = fn(&Sqlite, &SqliteTable) -> Result<()>;
+    let changes: [(Change, usize); 4] = [
+        (|_, table| table.clear(), 0),
+        (|adapter, table| put(adapter, table, 2, vec![2]), 1),
+        (|adapter, _| adapter.0.journal.settle(), 1),
+        (|adapter, _| adapter.0.journal.writer()?.settle(), 1),
+    ];
+    for (number, (change, count)) in changes.into_iter().enumerate() {
+        let place = Place::new();
+        let adapter = place.adapter();
+        let table = table(&adapter);
+        // The next commit moves this row.
+        put(&adapter, &table, 1, vec![1; LIMIT as usize / 2]).unwrap();
+        if count == 0 {
+            adapter.0.journal.writer().unwrap().settle().unwrap();
+        }
+        let old = adapter.snapshot().unwrap();
+        let journal = Arc::clone(&adapter.0.journal);
+        let hook = move || {
+            let broken = std::io::Error::other("injected by the test");
+            journal.fail(broken.into());
+        };
+        PAUSE.set(Some(("committed", Box::new(hook))));
+        assert_eq!(change(&adapter, &table).unwrap_err().kind(), ErrorKind::Io);
+        // The first gets a new connection, and the second the one in the older state.
+        let present = adapter.snapshot().unwrap();
+        drop(old);
+        let older = adapter.snapshot().unwrap();
+        let found = [present, older].map(|snapshot| snapshot.range(&table, ALL).count());
+        assert_eq!(found, [count; 2], "change {number}");
+    }
+}
+
 /// Large values are read when a caller asks for them, from the state of their range.
 #[test]
 fn late_values_fit() {

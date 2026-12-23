@@ -338,11 +338,14 @@ impl<'a> WriterTurn<'a> {
         })?;
         let recent = &self.journal.recent;
         let _changing = recent.change_tables();
-        self.end(sequence)?;
+        let ended = self.end(sequence);
         #[cfg(test)]
         crate::gate::pause("cleared");
-        recent.restart(sequence);
-        Ok(())
+        // The rows may be gone although it has failed.
+        if self.writer.sequence == sequence {
+            recent.restart(sequence);
+        }
+        ended
     }
 
     fn commit<T>(
@@ -385,6 +388,8 @@ impl<'a> WriterTurn<'a> {
         }
         self.writer.sequence = sequence;
         self.note_length();
+        #[cfg(test)]
+        crate::gate::pause("committed");
         if self.journal.check().is_err() {
             // The log may have a hole before this commit, which ends it for a recovery.
             return Err(Error::new(
