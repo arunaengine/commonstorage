@@ -13,6 +13,7 @@ mod keyspaces;
 mod order;
 mod reads;
 mod snapshots;
+mod sorted;
 mod support;
 
 /// Declares each listed test once per adapter; `durable` tests need rows that outlive a handle,
@@ -145,6 +146,10 @@ contract! {
         failures::invalid_rows_fail,
         failures::conflict_refuses_nothing,
         close::closed_handles_fail,
+        sorted::sorted_keep_order,
+        sorted::sorted_cause_conflicts,
+        sorted::wrong_rows_fail,
+        sorted::sorted_beside_commits,
     ],
     durable: [
         durability::rows_survive_reopen,
@@ -155,6 +160,8 @@ contract! {
         durability::idle_sync_skipped,
         durability::torn_log_prefix,
         joined::torn_joined_whole,
+        sorted::sorted_survive_crash,
+        sorted::close_awaits_sorted,
         close::close_frees_folder,
         close::close_beside_work,
         close::close_awaits_commit,
