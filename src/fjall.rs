@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The adapter for Fjall. No Fjall type leaves this module except the row types of `Rows`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-#[cfg(unix)]
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError, RwLock, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockWriteGuard, Weak};
 use std::time::{Duration, Instant};
 
 use byteview::ByteView;
@@ -23,10 +21,11 @@ use crate::config::{
 };
 use crate::engine::{Engine, KeyBounds, Reader, Table};
 use crate::error::{Error, ErrorKind, Result};
+use crate::gate::{Gate, thread_number};
 use crate::read::{Rows, value_size};
 use crate::write::KEY_BYTES;
 use crate::written::WrittenRows;
-use lsm_tree::Guard as _;
+use lsm_tree::{Guard as _, SequenceNumberCounter};
 
 /// Key that a checkpoint writes back unchanged, or removes while it is absent.
 const CHECKPOINT: &[u8] = b"\xffcheckpoint";
@@ -65,7 +64,12 @@ pub(crate) struct Fjall(Arc<Open>);
 
 /// Behind one pointer, since every batch and transaction holds it.
 struct Open {
-    database: Database,
+    /// Gone after a close, as the rows of every table are. Each of them holds the folder.
+    database: Gate<Database>,
+    /// The number that the next commit gets, and the one after the last visible commit.
+    numbers: [SequenceNumberCounter; 2],
+    tables: Mutex<Tables>,
+    ranges: Ranges,
     transactions: bool,
     log: Arc<CommitLog<FjallTable>>,
     states: States,
@@ -75,6 +79,13 @@ struct Open {
     /// Whether the name of a keyspace may not be on disk yet. Held while one is created.
     #[cfg(unix)]
     unsynced: Mutex<bool>,
+}
+
+/// What a close has to take away, since it may be in the hands of any caller.
+#[derive(Default)]
+struct Tables {
+    open: HashMap<KeyspaceId, Arc<Gate<fjall::Keyspace>>>,
+    closed: bool,
 }
 
 /// Which state new snapshots show. Upkeep can publish a number above that of a commit that is
@@ -130,6 +141,11 @@ impl Fjall {
         // would then forget what the first pin keeps.
         database.supervisor.seqno.fetch_max(1);
         database.supervisor.snapshot_tracker.set(1);
+        let supervisor = &database.supervisor;
+        let numbers = [
+            supervisor.seqno.clone(),
+            supervisor.snapshot_tracker.get_ref(),
+        ];
         let states = States {
             shown: RwLock::new(Shown {
                 before: None,
@@ -139,7 +155,10 @@ impl Fjall {
         };
         let written = (options.cache_bytes.unwrap_or(0) / 4).max(WRITTEN_BYTES);
         Ok(Self(Arc::new(Open {
-            database,
+            database: Gate::new(&database),
+            numbers,
+            tables: Mutex::default(),
+            ranges: Ranges::default(),
             transactions: options.transactions,
             log: Arc::default(),
             states,
@@ -149,13 +168,24 @@ impl Fjall {
         })))
     }
 
-    fn inner(&self) -> &Database {
-        &self.0.database
+    /// Runs `work` on the database unless it is closed.
+    fn with<T>(&self, work: impl FnOnce(&Database) -> Result<T>) -> Result<T> {
+        self.0.database.with(work)
+    }
+
+    #[cfg(test)]
+    fn raw(&self) -> Database {
+        self.with(|database| Ok(database.clone())).unwrap()
+    }
+
+    /// The number after the last visible commit.
+    fn visible(&self) -> u64 {
+        self.0.numbers[1].get()
     }
 
     fn persist(&self, durability: Durability) -> Result<()> {
         let mode = persist_mode(durability);
-        self.inner().persist(mode).map_err(named_error)
+        self.with(|database| database.persist(mode).map_err(named_error))
     }
 
     /// Waits until Fjall has flushed and merged enough of the tables to take more rows. Fjall
@@ -163,7 +193,7 @@ impl Fjall {
     fn make_room(&self, tables: &[FjallTable]) -> Result<()> {
         let start = Instant::now();
         for table in tables {
-            while !table.has_room() {
+            while !table.has_room()? {
                 self.persist(Durability::Buffer)?;
                 if start.elapsed() >= STALLED {
                     table.merge_first_level(start.elapsed().as_secs())?;
@@ -186,14 +216,14 @@ impl Fjall {
         let states = &self.0.states;
         // Read with the lock held, so that no reader gets a higher number and then this one.
         let mut shown = states.lock();
-        shown.before = Some(self.inner().visible_seqno());
+        shown.before = Some(self.visible());
         #[cfg(test)]
         pause("before");
         drop(shown);
         let _written = Written(states);
         // A state chosen until now was visible, and one chosen until the end is the state before.
         // Neither is above the counter, so `least` is not below any state without this change.
-        let least = self.inner().seqno();
+        let least = self.0.numbers[0].get();
         #[cfg(test)]
         pause("least");
         change(least)
@@ -214,7 +244,7 @@ impl Fjall {
     fn state(&self) -> FjallSnapshot {
         let shown = self.0.states.shown.read();
         let shown = shown.unwrap_or_else(PoisonError::into_inner);
-        let visible = self.inner().visible_seqno();
+        let visible = self.visible();
         #[cfg(test)]
         pause("visible");
         FjallSnapshot {
@@ -225,13 +255,14 @@ impl Fjall {
 
     /// Lets compactions drop the rows that only states before the present one hold. The caller
     /// has the lead, and no change runs.
-    fn renew_pin(&self) {
+    fn renew_pin(&self) -> Result<()> {
         let states = &self.0.states;
-        let pin = Arc::new(self.inner().snapshot());
+        let pin = Arc::new(self.with(|database| Ok(database.snapshot()))?);
         states.pinned.store(0, Ordering::Relaxed);
         // Closing the old one can take a while, so the lock ends before.
         let old = std::mem::replace(&mut states.lock().pin, pin);
         drop(old);
+        Ok(())
     }
 }
 
@@ -242,37 +273,45 @@ impl Engine for Fjall {
     type Batch = Batch<Self>;
 
     fn open_keyspace(&self, name: &str, options: &KeyspaceOptions) -> Result<FjallTable> {
-        if !self.inner().keyspace_exists(name) {
+        if !self.has_keyspace(name)? {
             // Fjall would create it also after a flush failed in the background.
             self.persist(Durability::Buffer)?;
         }
         #[cfg(unix)]
         let mut unsynced = (self.0.unsynced.lock()).unwrap_or_else(PoisonError::into_inner);
         #[cfg(unix)]
-        if !self.inner().keyspace_exists(name) {
+        if !self.has_keyspace(name)? {
             *unsynced = true;
         }
-        let rows = (self.inner())
-            .keyspace(name, || create_options(options))
-            .map_err(named_error)?;
-        // Fjall syncs the new folder but not its name, without which a restart skips its rows.
-        #[cfg(unix)]
-        if *unsynced && let Some(parent) = rows.path().parent() {
-            std::fs::File::open(parent)?.sync_all()?;
-            *unsynced = false;
-        }
-        Ok(FjallTable {
-            rows,
-            database: self.clone(),
+        self.with(|database| {
+            let rows =
+                (database.keyspace(name, || create_options(options))).map_err(named_error)?;
+            // Fjall syncs the new folder but not its name, without which a restart skips its rows.
+            #[cfg(unix)]
+            if *unsynced && let Some(parent) = rows.path().parent() {
+                std::fs::File::open(parent)?.sync_all()?;
+                *unsynced = false;
+            }
+            let mut tables = lock(&self.0.tables);
+            if tables.closed {
+                return Err(Error::closed());
+            }
+            let gate = || Arc::new(Gate::new(&rows));
+            Ok(FjallTable {
+                id: rows.id(),
+                name: (&**rows.name()).into(),
+                rows: Arc::clone(tables.open.entry(rows.id()).or_insert_with(gate)),
+                database: self.clone(),
+            })
         })
     }
 
     fn has_keyspace(&self, name: &str) -> Result<bool> {
-        Ok(self.inner().keyspace_exists(name))
+        self.with(|database| Ok(database.keyspace_exists(name)))
     }
 
     fn keyspace_names(&self) -> Result<Vec<String>> {
-        let names = self.inner().list_keyspace_names();
+        let names = self.with(|database| Ok(database.list_keyspace_names()))?;
         Ok(names.iter().map(|name| String::from(&**name)).collect())
     }
 
@@ -285,11 +324,12 @@ impl Engine for Fjall {
     }
 
     fn raise_sequence(&self, least: u64) -> Result<()> {
-        let supervisor = &self.inner().supervisor;
         self.change_alone(|| {
-            supervisor.seqno.fetch_max(least);
-            supervisor.snapshot_tracker.set(least);
-            Ok(())
+            self.with(|database| {
+                database.supervisor.seqno.fetch_max(least);
+                database.supervisor.snapshot_tracker.set(least);
+                Ok(())
+            })
         })
     }
 
@@ -313,6 +353,22 @@ impl Engine for Fjall {
         self.persist(Durability::Buffer)
     }
 
+    /// The tables go first, so that none of them asks the threads of Fjall for more work, and the
+    /// ranges last, since only a table gives a new one.
+    fn close(&self) -> Result<()> {
+        let synced = self.persist(Durability::SyncAll);
+        let mut tables = lock(&self.0.tables);
+        tables.closed = true;
+        let open = std::mem::take(&mut tables.open);
+        drop(tables);
+        open.values().for_each(|rows| rows.close());
+        // Its last handle waits for the threads of Fjall to end.
+        self.0.database.close();
+        self.0.ranges.close();
+        self.0.written.clear();
+        synced
+    }
+
     fn strengths(&self) -> Strengths {
         Strengths {
             cheap_syncs: false,
@@ -321,28 +377,33 @@ impl Engine for Fjall {
     }
 
     fn disk_bytes(&self) -> Result<u64> {
-        self.inner().disk_space().map_err(named_error)
+        self.with(|database| database.disk_space().map_err(named_error))
     }
 
     fn journal_bytes(&self) -> Result<u64> {
-        self.inner().journal_disk_space().map_err(named_error)
+        self.with(|database| database.journal_disk_space().map_err(named_error))
     }
 
     fn journal_files(&self) -> usize {
-        self.inner().journal_count()
+        self.with(|database| Ok(database.journal_count()))
+            .unwrap_or(0)
     }
 
     fn buffer_bytes(&self) -> u64 {
-        self.inner().write_buffer_size()
+        self.with(|database| Ok(database.write_buffer_size()))
+            .unwrap_or(0)
     }
 
     /// Checkpoints every keyspace without unflushed rows, since any of them may hold old
     /// journals. Fjall flushes the others itself once journals grow.
     fn trim_journal(&self) -> Result<()> {
-        for name in self.inner().list_keyspace_names() {
+        for name in self.keyspace_names()? {
             let table = self.open_keyspace(&name, &KeyspaceOptions::default())?;
-            let rows = &table.rows;
-            if rows.tree.active_memtable().is_empty() && rows.sealed_memtable_count() == 0 {
+            let is_empty = table.rows.with(|rows| {
+                let sealed = rows.sealed_memtable_count();
+                Ok(rows.tree.active_memtable().is_empty() && sealed == 0)
+            });
+            if is_empty? {
                 table.release_journal()?;
             }
         }
@@ -356,7 +417,8 @@ impl Applier for Fjall {
     }
 
     fn has_room(&self, writes: &Writes<FjallTable>) -> bool {
-        writes.tables.iter().all(FjallTable::has_room)
+        let full = |table: &FjallTable| table.has_room().is_ok_and(|has_room| !has_room);
+        !writes.tables.iter().any(full)
     }
 
     fn wait_room(&self, writes: &Writes<FjallTable>) -> Result<()> {
@@ -385,12 +447,13 @@ impl Applier for Fjall {
         let bytes = |writes: &Writes<_>| writes.bytes as u64 + COMMIT_BYTES;
         let bytes: u64 = commits.iter().map(bytes).sum();
         if self.0.states.pinned.fetch_add(bytes, Ordering::Relaxed) >= PINNED_BYTES {
-            self.renew_pin();
+            self.renew_pin()?;
         }
         let rows = commits.iter().map(|writes| writes.rows.len()).sum();
         let count = commits.len() as u64;
-        let mut batch = OwnedWriteBatch::with_capacity(self.inner().clone(), rows)
-            .durability(Some(persist_mode(durability)));
+        let batch = |database: &Database| OwnedWriteBatch::with_capacity(database.clone(), rows);
+        let batch = self.with(|database| Ok(batch(database)))?;
+        let mut batch = batch.durability(Some(persist_mode(durability)));
         for writes in &mut *commits {
             for row in &mut writes.rows {
                 let table = &writes.tables[row.table].rows;
@@ -399,15 +462,18 @@ impl Applier for Fjall {
                     true => (row.key.clone(), row.value.clone()),
                     false => (std::mem::take(&mut row.key), row.value.take()),
                 };
-                match value {
-                    Some(value) => batch.insert(table, key, value),
-                    None => batch.remove(table, key),
-                }
+                table.with(|table| {
+                    match value {
+                        Some(value) => batch.insert(table, key, value),
+                        None => batch.remove(table, key),
+                    }
+                    Ok(())
+                })?;
             }
         }
         self.change(|least| {
             // The database counts all as one commit, and each raises the sequence.
-            self.inner().supervisor.seqno.fetch_max(least + count - 1);
+            self.0.numbers[0].fetch_max(least + count - 1);
             batch.commit().map_err(named_error)?;
             if self.0.transactions {
                 self.note_rows(commits, least + count);
@@ -419,55 +485,84 @@ impl Applier for Fjall {
 
 #[derive(Clone)]
 pub(crate) struct FjallTable {
-    rows: fjall::Keyspace,
+    id: KeyspaceId,
+    name: Arc<str>,
+    rows: Arc<Gate<fjall::Keyspace>>,
     database: Fjall,
 }
 
 impl FjallTable {
-    fn has_room(&self) -> bool {
-        self.rows.sealed_memtable_count() < SEALED_MEMTABLES
-            && self.rows.tree.l0_run_count() < FIRST_RUNS
+    #[cfg(test)]
+    fn raw(&self) -> fjall::Keyspace {
+        self.rows.with(|rows| Ok(rows.clone())).unwrap()
+    }
+
+    fn has_room(&self) -> Result<bool> {
+        self.rows.with(|rows| {
+            let sealed = rows.sealed_memtable_count();
+            Ok(sealed < SEALED_MEMTABLES && rows.tree.l0_run_count() < FIRST_RUNS)
+        })
     }
 
     /// Fjall leaves a full first level alone while a lower level is further above its size, also if
     /// it can merge nothing there. Here no level below the next one counts, and that one less with
     /// each second. Does nothing while Fjall works on the two.
     fn merge_first_level(&self, seconds: u64) -> Result<()> {
-        if self.rows.tree.l0_run_count() < FIRST_RUNS {
-            return Ok(());
-        }
         let strategy = Leveled::default()
             .with_l0_threshold(1)
             .with_table_target_size(seconds.clamp(1, 16) * (256 << 20))
             .with_level_ratio_policy(vec![1e6]);
-        let tracker = &self.database.inner().supervisor.snapshot_tracker;
-        let merged = (self.rows.tree).compact(Arc::new(strategy), tracker.get_seqno_safe_to_gc());
-        merged.map_err(|error| tree_error(error).unapplied())
+        let oldest = |database: &Database| {
+            let tracker = &database.supervisor.snapshot_tracker;
+            Ok(tracker.get_seqno_safe_to_gc())
+        };
+        let oldest = self.database.with(oldest)?;
+        self.rows.with(|rows| {
+            if rows.tree.l0_run_count() < FIRST_RUNS {
+                return Ok(());
+            }
+            let merged = rows.tree.compact(Arc::new(strategy), oldest);
+            merged.map_err(|error| tree_error(error).unapplied())
+        })
     }
 
     /// The row in the state `sequence`, if it was written lately and not again since.
     #[inline]
     fn find(&self, key: &[u8], sequence: u64) -> Option<Option<ByteView>> {
-        self.database.0.written.find(self.rows.id(), key, sequence)
+        self.database.0.written.find(self.id, key, sequence)
+    }
+
+    /// Hands the rows in memory over to the threads of Fjall.
+    fn rotate(&self) -> Result<()> {
+        let rotate = |rows: &fjall::Keyspace| rows.rotate_memtable().map(drop);
+        self.rows.with(|rows| rotate(rows).map_err(named_error))
     }
 
     fn rows_at(&self, sequence: u64, pin: Arc<fjall::Snapshot>, bounds: KeyBounds<'_>) -> Rows {
-        let rows = self.rows.tree.range::<&[u8], _>(bounds, sequence, None);
-        Rows::fjall(FjallRows {
-            rows,
-            _pin: pin,
-            _database: self.database.clone(),
-        })
+        let open = |rows: &fjall::Keyspace| {
+            let rows = rows.tree.range::<&[u8], _>(bounds, sequence, None);
+            Ok(self.database.0.ranges.enter(rows))
+        };
+        match self.rows.with(open) {
+            Ok((part, rows)) => Rows::fjall(FjallRows {
+                rows,
+                part,
+                closed: false,
+                _pin: pin,
+                database: self.database.clone(),
+            }),
+            Err(error) => Rows::failed(error),
+        }
     }
 }
 
 impl Table for FjallTable {
     fn id(&self) -> KeyspaceId {
-        self.rows.id()
+        self.id
     }
 
     fn name(&self) -> &str {
-        self.rows.name()
+        &self.name
     }
 
     #[inline]
@@ -478,13 +573,14 @@ impl Table for FjallTable {
         if let Some(value) = self.find(key, u64::MAX) {
             return Ok(value);
         }
-        let value = self.rows.get(key).map_err(named_error)?;
+        let value = self.rows.with(|rows| rows.get(key).map_err(named_error))?;
         Ok(value.map(Into::into))
     }
 
     #[inline]
     fn contains_key(&self, key: &[u8]) -> Result<bool> {
-        Ok(key.len() <= KEY_BYTES && self.rows.contains_key(key).map_err(named_error)?)
+        let found = |rows: &fjall::Keyspace| rows.contains_key(key).map_err(named_error);
+        Ok(key.len() <= KEY_BYTES && self.rows.with(found)?)
     }
 
     #[inline]
@@ -492,7 +588,8 @@ impl Table for FjallTable {
         if key.len() > KEY_BYTES {
             return Ok(None);
         }
-        self.rows.size_of(key).map_err(named_error)
+        self.rows
+            .with(|rows| rows.size_of(key).map_err(named_error))
     }
 
     fn range(&self, bounds: KeyBounds<'_>) -> Rows {
@@ -507,22 +604,24 @@ impl Table for FjallTable {
         self.database.change_alone(|| {
             self.database.persist(Durability::SyncAll)?;
             self.database.0.written.clear();
-            self.rows.clear().map_err(named_error)?;
-            // The rows are gone, so nothing that fails from here on may say otherwise. The next
-            // write reports a database that has failed meanwhile.
-            let _ = self.rows.remove(CHECKPOINT);
-            Ok(())
+            self.rows.with(|rows| {
+                rows.clear().map_err(named_error)?;
+                // The rows are gone, so nothing that fails from here on may say otherwise. The next
+                // write reports a database that has failed meanwhile.
+                let _ = rows.remove(CHECKPOINT);
+                Ok(())
+            })
         })?;
-        let _ = self.rows.rotate_memtable();
+        let _ = self.rotate();
         Ok(())
     }
 
     fn flush(&self) -> Result<()> {
         let lead = self.database.0.log.lead();
-        self.database.renew_pin();
+        self.database.renew_pin()?;
         drop(lead);
-        self.rows.rotate_memtable().map_err(named_error)?;
-        while self.rows.sealed_memtable_count() > 0 {
+        self.rotate()?;
+        while self.rows.with(|rows| Ok(rows.sealed_memtable_count()))? > 0 {
             // Fails once a background flush failed, after which the count never falls.
             self.database.sync(Durability::Buffer)?;
             std::thread::sleep(FLUSH_POLL);
@@ -532,7 +631,7 @@ impl Table for FjallTable {
 
     fn compact(&self) -> Result<()> {
         self.flush()?;
-        self.rows.major_compact().map_err(named_error)
+        (self.rows).with(|rows| rows.major_compact().map_err(named_error))
     }
 
     /// Flushes a write newer than every journal that holds the keyspace. A compaction can drop
@@ -543,22 +642,24 @@ impl Table for FjallTable {
         // No commit runs meanwhile, so the row that is read is still the latest.
         let written = self.database.change_alone(|| {
             self.database.make_room(table)?;
-            match self.rows.get(CHECKPOINT).map_err(named_error)? {
-                Some(value) => self.rows.insert(CHECKPOINT, value),
-                None => self.rows.remove(CHECKPOINT),
-            }
-            .map_err(named_error)
+            self.rows.with(|rows| {
+                match rows.get(CHECKPOINT).map_err(named_error)? {
+                    Some(value) => rows.insert(CHECKPOINT, value),
+                    None => rows.remove(CHECKPOINT),
+                }
+                .map_err(named_error)
+            })
         });
         written?;
-        self.rows.rotate_memtable().map(drop).map_err(named_error)
+        self.rotate()
     }
 
     fn disk_bytes(&self) -> u64 {
-        self.rows.disk_space()
+        self.rows.with(|rows| Ok(rows.disk_space())).unwrap_or(0)
     }
 
     fn table_count(&self) -> usize {
-        self.rows.table_count()
+        self.rows.with(|rows| Ok(rows.table_count())).unwrap_or(0)
     }
 }
 
@@ -583,8 +684,8 @@ impl Reader<FjallTable> for FjallSnapshot {
         if let Some(value) = keyspace.find(key, self.sequence) {
             return Ok(value);
         }
-        let value = keyspace.rows.tree.get(key, self.sequence);
-        Ok(value.map_err(tree_error)?.map(Into::into))
+        let read = |rows: &fjall::Keyspace| rows.tree.get(key, self.sequence).map_err(tree_error);
+        Ok(keyspace.rows.with(read)?.map(Into::into))
     }
 
     #[inline]
@@ -592,8 +693,10 @@ impl Reader<FjallTable> for FjallSnapshot {
         if let Some(value) = keyspace.find(key, self.sequence) {
             return Ok(value.is_some());
         }
-        let found = |key| keyspace.rows.tree.contains_key(key, self.sequence);
-        Ok(key.len() <= KEY_BYTES && found(key).map_err(tree_error)?)
+        let found = |rows: &fjall::Keyspace| {
+            (rows.tree.contains_key(key, self.sequence)).map_err(tree_error)
+        };
+        Ok(key.len() <= KEY_BYTES && keyspace.rows.with(found)?)
     }
 
     #[inline]
@@ -604,7 +707,9 @@ impl Reader<FjallTable> for FjallSnapshot {
         if let Some(value) = keyspace.find(key, self.sequence) {
             return Ok(value.map(|value| value_size(&value)));
         }
-        (keyspace.rows.tree.size_of(key, self.sequence)).map_err(tree_error)
+        let size =
+            |rows: &fjall::Keyspace| (rows.tree.size_of(key, self.sequence)).map_err(tree_error);
+        keyspace.rows.with(size)
     }
 
     fn range(&self, keyspace: &FjallTable, bounds: KeyBounds<'_>) -> Rows {
@@ -612,27 +717,81 @@ impl Reader<FjallTable> for FjallSnapshot {
     }
 }
 
-/// A range that keeps its rows from being merged away, and its database open: Fjall removes a
-/// file once its last reader ends, also after the database was opened anew and uses that name
-/// again.
+/// The open ranges, so that a close can end them. Fjall removes a file once its last reader ends,
+/// also after the database was opened anew and uses that name again.
+#[derive(Default)]
+struct Ranges([Part; 32]);
+
+/// Threads that use different parts share no cache line.
+#[derive(Default)]
+#[repr(align(128))]
+struct Part(Mutex<HashMap<usize, Weak<OpenRange>>>);
+
+type OpenRange = Mutex<Option<RangeRows>>;
+type RangeRows = Box<dyn DoubleEndedIterator<Item = lsm_tree::IterGuardImpl> + Send>;
+
+impl Ranges {
+    /// Notes a range and returns it with its part.
+    fn enter(&self, rows: RangeRows) -> (usize, Arc<OpenRange>) {
+        let rows = Arc::new(Mutex::new(Some(rows)));
+        let part = thread_number() % self.0.len();
+        let place = Arc::as_ptr(&rows).addr();
+        lock(&self.0[part].0).insert(place, Arc::downgrade(&rows));
+        (part, rows)
+    }
+
+    fn leave(&self, part: usize, rows: &Arc<OpenRange>) {
+        lock(&self.0[part].0).remove(&Arc::as_ptr(rows).addr());
+    }
+
+    fn close(&self) {
+        for Part(open) in &self.0 {
+            let open = std::mem::take(&mut *lock(open));
+            for rows in open.values().filter_map(Weak::upgrade) {
+                drop(lock(&rows).take());
+            }
+        }
+    }
+}
+
+/// A range that keeps its rows from being merged away, and its database open.
 pub(crate) struct FjallRows {
-    rows: Box<dyn DoubleEndedIterator<Item = lsm_tree::IterGuardImpl> + Send>,
+    /// Gone after a close.
+    rows: Arc<OpenRange>,
+    part: usize,
+    /// Whether the caller knows of the close.
+    closed: bool,
     _pin: Arc<fjall::Snapshot>,
-    _database: Fjall,
+    database: Fjall,
+}
+
+impl Drop for FjallRows {
+    fn drop(&mut self) {
+        self.database.0.ranges.leave(self.part, &self.rows);
+    }
 }
 
 impl FjallRows {
     #[inline]
     pub(crate) fn take(&mut self, reverse: bool) -> Option<Result<(ByteView, ByteView)>> {
+        let mut rows = lock(&self.rows);
+        let Some(rows) = &mut *rows else {
+            let told = std::mem::replace(&mut self.closed, true);
+            return (!told).then(|| Err(Error::closed()));
+        };
         let row = match reverse {
-            true => self.rows.next_back(),
-            false => self.rows.next(),
+            true => rows.next_back(),
+            false => rows.next(),
         };
         row.map(|row| {
             let (key, value) = row.into_inner().map_err(tree_error)?;
             Ok((key.into(), value.into()))
         })
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn persist_mode(durability: Durability) -> PersistMode {
@@ -831,7 +990,7 @@ mod tests {
             let snapshot = database.snapshot();
             assert_eq!(snapshot.sequence(), before);
             assert_eq!(fjall.sequence()?, before);
-            let rows = &adapter(&database, &table).rows;
+            let rows = &adapter(&database, &table).raw();
             rows.insert("key", "new").unwrap();
             let (key, value) = ("key".into(), Some("new".into()));
             fjall.0.written.note(rows.id(), key, value, least + 1);
@@ -850,7 +1009,7 @@ mod tests {
 
     /// Stands for a flush that ends now, which takes a number and publishes it.
     fn end_flush(fjall: &Fjall) {
-        let supervisor = &fjall.inner().supervisor;
+        let supervisor = &fjall.raw().supervisor;
         (supervisor.snapshot_tracker).set(supervisor.seqno.next() + 1);
     }
 
@@ -1020,12 +1179,12 @@ mod tests {
                 .data_block_compression_policy(CompressionPolicy::disabled())
                 .compaction_strategy(Arc::new(small))
         };
-        let fjall = adapter(&database, &rows).database.inner();
+        let fjall = adapter(&database, &rows).database.raw();
         fjall.keyspace("large", options).unwrap();
         let table = (database.keyspace("large", KeyspaceOptions::default())).unwrap();
         let (ended_tx, ended) = mpsc::channel();
         std::thread::spawn(move || {
-            let rows = &adapter(&database, &table).rows;
+            let rows = &adapter(&database, &table).raw();
             for _ in 0..2 {
                 let mut batch = database.batch();
                 for number in 0..60 {
@@ -1057,9 +1216,9 @@ mod tests {
         let database = Database::open(DatabaseKind::Fjall, folder.path(), options).unwrap();
         let table = |name| database.keyspace(name, KeyspaceOptions::default()).unwrap();
         let slow = ["one", "two", "three"].map(table);
-        let trees = (slow.each_ref()).map(|table| &adapter(&database, table).rows);
-        let held = trees.map(|rows| rows.tree.get_flush_lock());
-        for (table, rows) in slow.iter().zip(trees) {
+        let trees = (slow.each_ref()).map(|table| adapter(&database, table).raw());
+        let held = trees.each_ref().map(|rows| rows.tree.get_flush_lock());
+        for (table, rows) in slow.iter().zip(&trees) {
             table.insert("key", "row").unwrap();
             rows.rotate_memtable().unwrap();
         }
@@ -1104,7 +1263,7 @@ mod tests {
         table.insert("key", "row").unwrap();
         let files = folder.path().join("keyspaces");
         std::fs::remove_dir_all(&files).unwrap();
-        rows.rows.rotate_memtable().unwrap();
+        rows.raw().rotate_memtable().unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while rows.database.persist(Durability::Buffer).is_ok() {
             assert!(std::time::Instant::now() < deadline, "no flush failed");
@@ -1133,8 +1292,8 @@ mod tests {
         let (other, rows) = (other.unwrap(), adapter(&database, &table));
         // As many memtables as Fjall allows, with no thread on its way to flush them.
         for number in 0..4_u32 {
-            rows.rows.tree.insert(number.to_be_bytes(), "row", 1);
-            rows.rows.tree.rotate_memtable().unwrap();
+            rows.raw().tree.insert(number.to_be_bytes(), "row", 1);
+            rows.raw().tree.rotate_memtable().unwrap();
         }
         std::fs::remove_dir_all(folder.path().join("keyspaces")).unwrap();
         // Threads that hang must fail the test and not hold it, so they are not joined.
@@ -1158,8 +1317,8 @@ mod tests {
         let free = other.clone();
         start(Box::new(move || free.insert("key", "row")));
         assert_eq!(next(30).expect("another keyspace hangs"), Ok(()));
-        rows.rows.tree.insert("last", "row", 1);
-        rows.rows.rotate_memtable().unwrap();
+        rows.raw().tree.insert("last", "row", 1);
+        rows.raw().rotate_memtable().unwrap();
         for _ in 0..7 {
             let refused = next(30).expect("a writer hangs");
             assert_eq!(refused, Err(ErrorKind::Refused));
