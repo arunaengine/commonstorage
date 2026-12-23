@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use byteview::ByteView;
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, Row};
+use rusqlite::{Connection, Row, Statement};
 use xxhash_rust::xxh3::{Xxh3Default, xxh3_64};
 
 use crate::buffered::{KeyspaceId, Write};
@@ -141,6 +141,24 @@ impl TableInfo {
 
     pub(crate) fn get(&self, connection: &Connection, key: &[u8]) -> Result<Option<ByteView>> {
         let mut statement = connection.prepare_cached(&self.get).map_err(named_error)?;
+        self.fetch(&mut statement, key)
+    }
+
+    /// Reads the keys at `places` into the same places of `values`.
+    fn get_many(
+        &self,
+        connection: &Connection,
+        (keys, places): (&[&[u8]], &[usize]),
+        values: &mut [Option<ByteView>],
+    ) -> Result<()> {
+        let mut statement = connection.prepare_cached(&self.get).map_err(named_error)?;
+        for place in places {
+            values[*place] = self.fetch(&mut statement, keys[*place])?;
+        }
+        Ok(())
+    }
+
+    fn fetch(&self, statement: &mut Statement<'_>, key: &[u8]) -> Result<Option<ByteView>> {
         let mut rows = statement.query((key,)).map_err(named_error)?;
         let Some(row) = rows.next().map_err(named_error)? else {
             return Ok(None);
@@ -367,6 +385,27 @@ impl Reader<SqliteTable> for SqliteSnapshot {
 
     fn get(&self, keyspace: &SqliteTable, key: &[u8]) -> Result<Option<ByteView>> {
         self.get_row(&keyspace.info, key)
+    }
+
+    /// One turn on the connection serves all keys. Neighbours come one after another, since they
+    /// share most pages.
+    fn get_many(&self, keyspace: &SqliteTable, keys: &[&[u8]]) -> Result<Vec<Option<ByteView>>> {
+        let table = &keyspace.info;
+        let mut places = Vec::with_capacity(keys.len());
+        let mut values: Vec<_> = (keys.iter().enumerate())
+            .map(|(place, key)| {
+                let found = self.find(table, key);
+                if found.is_none() {
+                    places.push(place);
+                }
+                found.flatten()
+            })
+            .collect();
+        places.sort_unstable_by_key(|place| keys[*place]);
+        self.read_table(table, (), |connection| {
+            table.get_many(connection, (keys, &places), &mut values)
+        })?;
+        Ok(values)
     }
 
     fn contains_key(&self, keyspace: &SqliteTable, key: &[u8]) -> Result<bool> {

@@ -51,6 +51,11 @@ impl Keyspace {
         each_engine!(AnyKeyspace, &self.0.table, table => table.get(key.as_ref()))
     }
 
+    /// The latest values of `keys` in their order, all from one state.
+    pub fn get_many<K: AsRef<[u8]>>(&self, keys: &[K]) -> Result<Vec<Option<ByteView>>> {
+        self.0.database.snapshot().get_many(self, keys)
+    }
+
     #[inline]
     pub fn contains_key<K: AsRef<[u8]>>(&self, key: K) -> Result<bool> {
         each_engine!(AnyKeyspace, &self.0.table, table => table.contains_key(key.as_ref()))

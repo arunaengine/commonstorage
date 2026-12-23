@@ -260,6 +260,25 @@ impl<E: Applier> Reader<E::Keyspace> for Buffered<E> {
         }
     }
 
+    fn get_many(&self, keyspace: &E::Keyspace, keys: &[&[u8]]) -> Result<Vec<Option<ByteView>>> {
+        let read = |key: &&[u8]| (keyspace.id(), ReadKeys::One((*key).into()));
+        let mut reads = self.reads.lock().unwrap_or_else(PoisonError::into_inner);
+        reads.extend(keys.iter().map(read));
+        drop(reads);
+        let Some(own) = self.own_rows(keyspace) else {
+            return self.snapshot.get_many(keyspace, keys);
+        };
+        let stored: Vec<_> = (keys.iter().copied())
+            .filter(|key| !own.contains_key(*key))
+            .collect();
+        let mut stored = self.snapshot.get_many(keyspace, &stored)?.into_iter();
+        let value = |key: &&[u8]| match own.get(*key) {
+            Some(value) => value.clone(),
+            None => stored.next().flatten(),
+        };
+        Ok(keys.iter().map(value).collect())
+    }
+
     fn contains_key(&self, keyspace: &E::Keyspace, key: &[u8]) -> Result<bool> {
         self.note(keyspace, ReadKeys::One(key.into()));
         match self.own_value(keyspace, key) {

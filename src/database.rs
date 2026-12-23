@@ -194,10 +194,7 @@ impl Database {
     /// The state of the last visible commit over all keyspaces. A snapshot that could not be
     /// opened reports the reason on every read.
     pub fn snapshot(&self) -> Snapshot {
-        let inner = map_engine!(
-            AnyEngine => AnySnapshot, &self.0.engine, engine => engine.snapshot()
-        );
-        Snapshot::new(self.0.id, inner)
+        self.0.snapshot()
     }
 
     /// A number that rises with every visible commit. While it equals [`Snapshot::sequence`] of a
@@ -434,6 +431,13 @@ impl Shared {
             Some((Failure::AfterChange, error)) => change().and(Err(error)),
             Some((Failure::Panic, error)) => panic!("{error}"),
         }
+    }
+
+    pub(crate) fn snapshot(&self) -> Snapshot {
+        let inner = map_engine!(
+            AnyEngine => AnySnapshot, &self.engine, engine => engine.snapshot()
+        );
+        Snapshot::new(self.id, inner)
     }
 
     pub(crate) fn begin(self: &Arc<Self>) -> Result<WriteTransaction> {
