@@ -187,6 +187,16 @@ The adapter works around what it can. These cases remain:
 and none ever changes a result. A stored keyspace keeps the options it was created with. `Database::strengths` says
 what a database is good at, so that a caller can choose a strategy without asking for its name.
 
+Three uses decide more than any option:
+
+- Many keys are cheapest in one `get_many`, which reads them from one state with one turn on a connection.
+- A queue whose front is removed again and again should not be read from its beginning where `deletes_in_place` is false.
+  Fjall passes every removed row, about half a microsecond each, until a compaction drops them. A scan that starts behind
+  the last removed key passes none. If a queue cannot do that, it should have a keyspace of its own, which `compact`
+  frees in some 10 milliseconds. SQLite finds the first row in microseconds in any case.
+- Short commits let readers of SQLite stay in their state, see above. Many documents belong into one commit all the same,
+  since a commit costs more than the readers save.
+
 # Tools
 
 The feature `tools` adds the modules `backup`, `migrate`, `export` and `staging`. They use only the interface above, so
