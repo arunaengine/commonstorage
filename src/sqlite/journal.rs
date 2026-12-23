@@ -33,8 +33,8 @@ const MARK_TRIES: usize = 3;
 /// Copies of a full log one after another, each of what was written during the one before. Little
 /// is left then for the commit that starts it again.
 const PASSES: usize = 8;
-/// The part of a full log that may be left.
-const REST_PART: u32 = 16;
+/// Frames that may be left, about eight megabytes. The commit has to sync them twice.
+const REST_FRAMES: u32 = 2048;
 /// How many times longer than a full one the log may be before commits slow down, and by how much
 /// for each frame that one has written and each time more.
 const LONG_LOG: u32 = 2;
@@ -195,7 +195,7 @@ impl Journal {
         let full = frames >= self.limit;
         let is_short = |copied| {
             let written = lock(&self.work).frames;
-            written.saturating_sub(copied) < self.limit / REST_PART
+            written.saturating_sub(copied) < REST_FRAMES.min(self.limit / 4)
         };
         for _ in 1..PASSES {
             if !full || copied < frames || is_short(copied) {
