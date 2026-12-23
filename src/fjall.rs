@@ -23,8 +23,9 @@ use crate::config::{
 };
 use crate::engine::{Engine, KeyBounds, Reader, Table};
 use crate::error::{Error, ErrorKind, Result};
-use crate::read::Rows;
+use crate::read::{Rows, value_size};
 use crate::write::KEY_BYTES;
+use crate::written::WrittenRows;
 use lsm_tree::Guard as _;
 
 /// Key that a checkpoint writes back unchanged, or removes while it is absent.
@@ -52,6 +53,9 @@ const STALLED: Duration = Duration::from_secs(1);
 /// is renewed at least every 64 commits.
 const PINNED_BYTES: u64 = 1 << 20;
 const COMMIT_BYTES: u64 = PINNED_BYTES / 64;
+/// Bytes of the rows written last that are found without a search. They get a quarter of what the
+/// caller allows if that is more.
+const WRITTEN_BYTES: u64 = 64 << 20;
 /// Pause between two looks at a running flush.
 const FLUSH_POLL: Duration = Duration::from_millis(10);
 
@@ -65,6 +69,9 @@ struct Open {
     transactions: bool,
     log: Arc<CommitLog<FjallTable>>,
     states: States,
+    /// Rows for reads of a state. It stays empty without transactions, since the rows of a commit
+    /// then have to appear in their order.
+    written: WrittenRows,
     /// Whether the name of a keyspace may not be on disk yet. Held while one is created.
     #[cfg(unix)]
     unsynced: Mutex<bool>,
@@ -130,11 +137,13 @@ impl Fjall {
             }),
             pinned: AtomicU64::new(0),
         };
+        let written = (options.cache_bytes.unwrap_or(0) / 4).max(WRITTEN_BYTES);
         Ok(Self(Arc::new(Open {
             database,
             transactions: options.transactions,
             log: Arc::default(),
             states,
+            written: WrittenRows::new(written),
             #[cfg(unix)]
             unsynced: Mutex::new(!options.read_only),
         })))
@@ -188,6 +197,17 @@ impl Fjall {
         #[cfg(test)]
         pause("least");
         change(least)
+    }
+
+    /// Lets reads find the rows of a commit without a search, before a new snapshot shows them.
+    fn note_rows(&self, commits: &mut [Writes<FjallTable>], sequence: u64) {
+        for writes in commits {
+            for row in &mut writes.rows {
+                let keyspace = writes.tables[row.table].id();
+                let (key, value) = (row.key.clone(), row.value.take());
+                self.0.written.note(keyspace, key, value, sequence);
+            }
+        }
     }
 
     /// The state that a new snapshot shows. No change begins or ends while it is chosen.
@@ -371,15 +391,15 @@ impl Applier for Fjall {
         let count = commits.len() as u64;
         let mut batch = OwnedWriteBatch::with_capacity(self.inner().clone(), rows)
             .durability(Some(persist_mode(durability)));
-        for writes in commits {
+        for writes in &mut *commits {
             for row in &mut writes.rows {
                 let table = &writes.tables[row.table].rows;
-                // Open transactions are told of the keys afterwards.
-                let key = match self.0.transactions {
-                    true => row.key.clone(),
-                    false => std::mem::take(&mut row.key),
+                // Later readers and open transactions are told of the rows afterwards.
+                let (key, value) = match self.0.transactions {
+                    true => (row.key.clone(), row.value.clone()),
+                    false => (std::mem::take(&mut row.key), row.value.take()),
                 };
-                match row.value.take() {
+                match value {
                     Some(value) => batch.insert(table, key, value),
                     None => batch.remove(table, key),
                 }
@@ -389,6 +409,9 @@ impl Applier for Fjall {
             // The database counts all as one commit, and each raises the sequence.
             self.inner().supervisor.seqno.fetch_max(least + count - 1);
             batch.commit().map_err(named_error)?;
+            if self.0.transactions {
+                self.note_rows(commits, least + count);
+            }
             Ok(least + count)
         })
     }
@@ -422,6 +445,12 @@ impl FjallTable {
         merged.map_err(|error| tree_error(error).unapplied())
     }
 
+    /// The row in the state `sequence`, if it was written lately and not again since.
+    #[inline]
+    fn find(&self, key: &[u8], sequence: u64) -> Option<Option<ByteView>> {
+        self.database.0.written.find(self.rows.id(), key, sequence)
+    }
+
     fn rows_at(&self, sequence: u64, pin: Arc<fjall::Snapshot>, bounds: KeyBounds<'_>) -> Rows {
         let rows = self.rows.tree.range::<&[u8], _>(bounds, sequence, None);
         Rows::fjall(FjallRows {
@@ -445,6 +474,9 @@ impl Table for FjallTable {
     fn get(&self, key: &[u8]) -> Result<Option<ByteView>> {
         if key.len() > KEY_BYTES {
             return Ok(None);
+        }
+        if let Some(value) = self.find(key, u64::MAX) {
+            return Ok(value);
         }
         let value = self.rows.get(key).map_err(named_error)?;
         Ok(value.map(Into::into))
@@ -474,6 +506,7 @@ impl Table for FjallTable {
         // new snapshots.
         self.database.change_alone(|| {
             self.database.persist(Durability::SyncAll)?;
+            self.database.0.written.clear();
             self.rows.clear().map_err(named_error)?;
             // The rows are gone, so nothing that fails from here on may say otherwise. The next
             // write reports a database that has failed meanwhile.
@@ -547,12 +580,18 @@ impl Reader<FjallTable> for FjallSnapshot {
         if key.len() > KEY_BYTES {
             return Ok(None);
         }
+        if let Some(value) = keyspace.find(key, self.sequence) {
+            return Ok(value);
+        }
         let value = keyspace.rows.tree.get(key, self.sequence);
         Ok(value.map_err(tree_error)?.map(Into::into))
     }
 
     #[inline]
     fn contains_key(&self, keyspace: &FjallTable, key: &[u8]) -> Result<bool> {
+        if let Some(value) = keyspace.find(key, self.sequence) {
+            return Ok(value.is_some());
+        }
         let found = |key| keyspace.rows.tree.contains_key(key, self.sequence);
         Ok(key.len() <= KEY_BYTES && found(key).map_err(tree_error)?)
     }
@@ -561,6 +600,9 @@ impl Reader<FjallTable> for FjallSnapshot {
     fn size_of(&self, keyspace: &FjallTable, key: &[u8]) -> Result<Option<u32>> {
         if key.len() > KEY_BYTES {
             return Ok(None);
+        }
+        if let Some(value) = keyspace.find(key, self.sequence) {
+            return Ok(value.map(|value| value_size(&value)));
         }
         (keyspace.rows.tree.size_of(key, self.sequence)).map_err(tree_error)
     }
@@ -789,10 +831,10 @@ mod tests {
             let snapshot = database.snapshot();
             assert_eq!(snapshot.sequence(), before);
             assert_eq!(fjall.sequence()?, before);
-            adapter(&database, &table)
-                .rows
-                .insert("key", "new")
-                .unwrap();
+            let rows = &adapter(&database, &table).rows;
+            rows.insert("key", "new").unwrap();
+            let (key, value) = ("key".into(), Some("new".into()));
+            fjall.0.written.note(rows.id(), key, value, least + 1);
             end_flush(fjall);
             for snapshot in [&snapshot, &database.snapshot()] {
                 assert_eq!(snapshot.sequence(), before);

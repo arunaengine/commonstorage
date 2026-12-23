@@ -31,6 +31,8 @@ mod sync;
 #[cfg(feature = "tools")]
 mod tree;
 mod write;
+#[cfg(feature = "fjall")]
+mod written;
 
 pub use byteview::ByteView;
 pub use config::{

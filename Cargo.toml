@@ -15,7 +15,7 @@ all-features = true
 
 [features]
 default = []
-fjall = ["dep:fjall", "dep:lsm-tree"]
+fjall = ["dep:fjall", "dep:lsm-tree", "dep:xxhash-rust"]
 sqlite = ["dep:rusqlite", "dep:xxhash-rust"]
 # Backups, copies between databases that are compared row by row, and exports.
 tools = ["dep:blake3", "dep:rustix", "dep:tempfile", "dep:thiserror"]
