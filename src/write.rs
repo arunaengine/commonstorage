@@ -219,6 +219,7 @@ impl WriteTransaction {
     /// Takes over what `later` writes, so that both become one commit.
     pub(crate) fn append(&mut self, later: Self) {
         self.writes += later.writes;
+        self.write_bytes += later.write_bytes;
         self.durability = self.durability.max(later.durability);
         with_pair!(
             (AnyTransaction, &mut self.inner), (AnyTransaction, later.inner),

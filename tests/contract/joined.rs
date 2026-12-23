@@ -209,6 +209,8 @@ pub fn view_shows_earlier(place: &Place) {
             .map(|(key, value)| (key.as_bytes().to_vec(), value.as_bytes().to_vec()))
             .collect();
         assert_eq!(collect(view.iter(&table)), expected);
+        // The keys and values of the earlier members, with what `prepare` has added to them.
+        assert_eq!(view.write_bytes(), [0, 15, 26][place]);
         let mut backward = keys(view.iter(&table).rev());
         backward.reverse();
         assert!(backward.iter().eq(expected.iter().map(|(key, _)| key)));
