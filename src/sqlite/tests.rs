@@ -351,7 +351,7 @@ fn vain_waits(adapter: &Sqlite) -> u64 {
 /// A snapshot is open whenever a commit begins, and yet the log starts again and no commit waits.
 /// The snapshots show their own state all the same.
 #[test]
-fn log_restarts_beside_snapshots() {
+fn restarts_beside_snapshots() {
     let place = Place::new();
     let adapter = place.adapter();
     let table = table(&adapter);
@@ -373,7 +373,7 @@ fn log_restarts_beside_snapshots() {
 
 /// A snapshot that stays open makes the log longer and holds up no commit.
 #[test]
-fn long_snapshot_waits_nothing() {
+fn long_snapshot_tolerated() {
     let place = Place::new();
     let adapter = place.adapter();
     let table = table(&adapter);
@@ -396,7 +396,7 @@ fn long_snapshot_waits_nothing() {
 /// If every commit finds a snapshot from before the last one, the log needs a wait to start
 /// again. It has to double after each wait in vain, so there are few of them.
 #[test]
-fn vain_waits_are_rare() {
+fn vain_waits_rare() {
     let place = Place::new();
     let adapter = place.adapter();
     let table = table(&adapter);
