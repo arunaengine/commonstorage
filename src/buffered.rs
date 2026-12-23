@@ -90,8 +90,6 @@ pub(crate) struct Buffered<E: Engine> {
     snapshot: E::Snapshot,
     own: Changes<E::Keyspace>,
     reads: Mutex<Reads>,
-    /// How many of the keys and ranges a joined commit has checked already.
-    checked: [usize; 2],
     ticket: Ticket<E::Keyspace>,
 }
 
@@ -126,18 +124,15 @@ impl<E: Applier> Buffered<E> {
             snapshot,
             own: Changes::new(),
             reads: Mutex::default(),
-            checked: [0; 2],
             ticket,
         })
     }
 
     /// Fails if a later commit wrote what this transaction has read, or `earlier` did, which
-    /// shares a commit with it. No other commit runs, so each read is checked once.
+    /// shares a commit with it.
     pub(crate) fn check_joined(&mut self, earlier: &Self) -> Result<()> {
         let reads = (self.reads.get_mut()).unwrap_or_else(PoisonError::into_inner);
-        let [keys, ranges] = self.checked;
-        self.checked = [reads.keys.len(), reads.ranges.len()];
-        let (keys, ranges) = (&reads.keys[keys..], &reads.ranges[ranges..]);
+        let (keys, ranges) = (&reads.keys, &reads.ranges);
         let changed = |range: &ReadRange| {
             let written = earlier.own.range(range.keyspace, range.bounds());
             written.is_some()

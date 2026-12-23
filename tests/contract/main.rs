@@ -131,6 +131,7 @@ contract! {
         joined::refused_leave_nothing,
         joined::view_shows_earlier,
         joined::late_reads_conflict,
+        joined::kept_members_checked,
         joined::wrong_members_fail,
         joined::members_share_commit,
         joined::strongest_durability_counts,

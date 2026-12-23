@@ -259,6 +259,35 @@ pub fn late_reads_conflict(place: &Place) {
     assert_eq!(keys(table.iter()), ["a", "changed"].map(str::as_bytes));
 }
 
+/// A transaction that `prepare` has kept back is checked from its first read on, whether it comes
+/// again as a member or in the place of one.
+pub fn kept_members_checked(place: &Place) {
+    let database = place.open();
+    let table = rows(&database, "rows");
+    for replaces in [false, true] {
+        let mut kept = None;
+        let first = vec![member(&database, &table, "read", "own")];
+        let answers = database.commit_joined(first, Durability::Buffer, |_, _, member| {
+            kept = Some(std::mem::replace(member, database.transaction()?));
+            Err(injected())
+        });
+        assert_eq!(kinds(&answers), [Some(ErrorKind::Io)]);
+        table.insert("read", "later").unwrap();
+        let again = match replaces {
+            true => member(&database, &table, "", "other"),
+            false => kept.take().unwrap(),
+        };
+        let answers = database.commit_joined(vec![again], Durability::Buffer, |_, _, member| {
+            if let Some(kept) = kept.take() {
+                *member = kept;
+            }
+            Ok(())
+        });
+        assert_eq!(kinds(&answers), [LOST], "replaces {replaces}");
+    }
+    assert_eq!(keys(table.iter()), [b"read"]);
+}
+
 /// Members that cannot commit alone cannot do so here, and the others do not notice.
 pub fn wrong_members_fail(place: &Place) {
     let database = place.open();
