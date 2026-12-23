@@ -8,6 +8,7 @@ use std::collections::btree_map::Entry;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::Instant;
 
 use byteview::ByteView;
 use rusqlite::Connection;
@@ -23,6 +24,8 @@ use crate::sqlite::table::{SqliteTable, TableInfo};
 const ROW_BYTES: usize = 100;
 /// Rows that are added at once. Readers wait meanwhile.
 const ADDED_ROWS: usize = 64;
+/// Rows that are moved before the next look at the time.
+const TIMED_ROWS: usize = 32;
 /// Words of the filter of a layer. With the rows of a full one it is wrong about few keys.
 const FILTER_WORDS: usize = 1 << 16;
 /// Removed rows that a page may pass. With more, the layer ends early, so that they leave memory
@@ -68,6 +71,21 @@ struct LayerTable {
 
 /// A row in a table, as the place up to which the rows of a layer have been moved.
 pub(crate) type RowPlace = (KeyspaceId, ByteView);
+
+/// How many rows of a layer are moved at once.
+#[derive(Clone, Copy)]
+pub(crate) struct Part {
+    pub(crate) bytes: usize,
+    /// When to stop earlier.
+    pub(crate) until: Option<Instant>,
+}
+
+impl Part {
+    pub(crate) const ALL: Self = Self {
+        bytes: usize::MAX,
+        until: None,
+    };
+}
 
 /// What the commits of a layer have made of one row.
 struct Versions {
@@ -347,16 +365,16 @@ impl Layer {
         self.bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
-    /// Writes the rows behind `place` into their tables until they make up `bytes`. Returns the
+    /// Writes the rows behind `place` into their tables until they make up the part. Returns the
     /// last of them, or `None` when no row is left.
     pub(crate) fn move_rows(
         &self,
         connection: &Connection,
         place: Option<&RowPlace>,
-        bytes: usize,
+        part: Part,
     ) -> Result<Option<RowPlace>> {
         let tables = self.read();
-        let mut left = bytes;
+        let (mut left, mut count) = (part.bytes, 0_usize);
         for (id, table) in tables.range(place.map_or(0, |(id, _)| *id)..) {
             let start = match place {
                 Some((moved, key)) if moved == id => Bound::Excluded(&**key),
@@ -370,6 +388,11 @@ impl Layer {
                 if wanted {
                     left = left.saturating_sub(row_bytes(key, value));
                     last = Some(*key);
+                    count += 1;
+                    let is_late = |until| Instant::now() >= until;
+                    if count.is_multiple_of(TIMED_ROWS) && part.until.is_some_and(is_late) {
+                        left = 0;
+                    }
                 }
                 wanted
             });

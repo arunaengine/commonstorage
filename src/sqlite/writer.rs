@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, MutexGuard};
+use std::time::{Duration, Instant};
 
 use rusqlite::wal::CheckpointMode;
 use rusqlite::{Connection, DEFAULT_NAME};
@@ -15,7 +16,7 @@ use crate::sqlite::blocks::{self, damaged};
 use crate::sqlite::errors::named_error;
 use crate::sqlite::journal::{Journal, VACUUM_PAGES};
 use crate::sqlite::pool::{read_sequence, run};
-use crate::sqlite::recent::{Layer, RowPlace, layer_bytes};
+use crate::sqlite::recent::{Layer, Part, RowPlace, layer_bytes};
 use crate::sqlite::table::{SqliteTable, TableInfo};
 
 /// Bytes of older rows that are moved for each byte of a commit, so that the rows of a layer have
@@ -25,6 +26,9 @@ const MOVED_BYTES: usize = 2;
 /// at most so many while memory is not full, since other commits wait meanwhile.
 const LEAST_BYTES: usize = 128 << 10;
 const MOST_BYTES: usize = 4 << 20;
+/// How long a commit moves rows of others while memory is not full. Their pages may have to be
+/// read from the disk.
+const MOVED_TIME: Duration = Duration::from_millis(40);
 
 /// The only connection that changes rows.
 pub(crate) struct WriteConnection {
@@ -96,7 +100,7 @@ impl WriteConnection {
         drop(read);
         if found {
             run(&self.connection, "BEGIN IMMEDIATE")?;
-            layer.move_rows(&self.connection, None, usize::MAX)?;
+            layer.move_rows(&self.connection, None, Part::ALL)?;
             self.forget_blocks(self.sequence)?;
             run(&self.connection, "COMMIT")?;
         }
@@ -163,11 +167,11 @@ impl WriteConnection {
     }
 
     /// Moves the next part of the older layer and returns its last row.
-    fn move_part(&self, bytes: usize) -> Result<Option<RowPlace>> {
+    fn move_part(&self, part: Part) -> Result<Option<RowPlace>> {
         let Some(Moving { layer, place }) = &self.moving else {
             return Ok(None);
         };
-        layer.move_rows(&self.connection, place.as_ref(), bytes)
+        layer.move_rows(&self.connection, place.as_ref(), part)
     }
 }
 
@@ -197,21 +201,28 @@ impl<'a> WriterTurn<'a> {
         let recent = &self.journal.recent;
         let sequence = self.writer.sequence + commits.len() as u64;
         let blocks = blocks::encode(commits);
-        self.writer.owed += commits.iter().map(layer_bytes).sum::<usize>() * MOVED_BYTES;
-        let part = match self.writer.owed {
-            ..LEAST_BYTES => 0,
-            owed if recent.is_full() => owed,
-            owed => owed.min(MOST_BYTES),
+        let own = commits.iter().map(layer_bytes).sum::<usize>() * MOVED_BYTES;
+        self.writer.owed += own;
+        let owed = self.writer.owed;
+        let part = if recent.is_full() {
+            // Memory must not grow on, so a commit makes more room than it takes.
+            let bytes = owed.min(own.max(MOST_BYTES));
+            Part { bytes, until: None }
+        } else {
+            let until = Some(Instant::now() + MOVED_TIME);
+            let bytes = owed.min(MOST_BYTES);
+            Part { bytes, until }
         };
         let work = |writer: &WriteConnection| {
             for (id, block) in (writer.next_block..).zip(&blocks) {
                 writer.store_block(id, sequence, block)?;
             }
-            if part == 0 {
+            if owed < LEAST_BYTES {
                 return Ok(None);
             }
             let place = writer.move_part(part)?;
-            Ok(Some((place, writer.remove_blocks(recent.moved(), part)?)))
+            let removed = writer.remove_blocks(recent.moved(), part.bytes)?;
+            Ok(Some((place, removed)))
         };
         let moved = self.commit(durability, sequence, work)?;
         let writer = &mut *self.writer;
@@ -226,7 +237,7 @@ impl<'a> WriterTurn<'a> {
         }
         recent.add(sequence, commits);
         if let Some((place, removed)) = moved {
-            writer.owed -= part;
+            writer.owed -= part.bytes;
             writer.blocks.drain(..removed);
             match (place, &mut writer.moving) {
                 (None, Some(_)) => {
@@ -254,11 +265,11 @@ impl<'a> WriterTurn<'a> {
         let layers = self.journal.recent.view().layers;
         let sequence = self.writer.sequence;
         self.commit(Durability::Buffer, sequence, |writer| {
-            writer.move_part(usize::MAX)?;
+            writer.move_part(Part::ALL)?;
             // The first layer is the one that is being moved.
             let rest = layers.iter().skip(usize::from(writer.moving.is_some()));
             for layer in rest {
-                layer.move_rows(&writer.connection, None, usize::MAX)?;
+                layer.move_rows(&writer.connection, None, Part::ALL)?;
             }
             writer.forget_blocks(sequence)
         })?;
@@ -318,7 +329,6 @@ impl<'a> WriterTurn<'a> {
         work: impl FnOnce(&WriteConnection) -> Result<T>,
     ) -> Result<T> {
         self.journal.start_again();
-        self.journal.slow_down();
         let ready = (self.set_durable(durability > Durability::Buffer))
             .and_then(|()| run(&self.writer.connection, "BEGIN IMMEDIATE"))
             .and_then(|()| work(&self.writer))

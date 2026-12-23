@@ -261,6 +261,7 @@ impl Applier for Sqlite {
     }
 
     fn apply(&self, commits: &mut [Writes<SqliteTable>], durability: Durability) -> Result<u64> {
+        self.0.journal.slow_down();
         self.0.journal.writer()?.write(commits, durability)
     }
 }

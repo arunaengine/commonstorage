@@ -191,10 +191,6 @@ impl Journal {
     /// Copies rows from the log into the database file as far as no snapshot needs the old
     /// ones. Commits and reads go on meanwhile.
     pub(crate) fn copy(&self) -> Result<()> {
-        let turn = self.writer()?;
-        self.readers.clear();
-        self.readers.renew(self.recent.begun());
-        drop(turn);
         let (mut frames, mut copied) = self.copy_once()?;
         let full = frames >= self.limit;
         let is_short = |copied| {
@@ -207,14 +203,12 @@ impl Journal {
             }
             (frames, copied) = self.copy_once()?;
         }
-        // Without a snapshot in the way it has copied all frames that it has found.
+        // Without a snapshot in the way it has copied all frames that it has found. Those that show
+        // all rows in the tables have been let go on.
         let hindered = frames.saturating_sub(copied) > self.limit / 4;
-        let held = if full && hindered {
-            self.readers.oldest().unwrap_or(0)
-        } else {
-            0
-        };
-        self.held.store(held, Ordering::Release);
+        let oldest = self.readers.oldest().filter(|_| full && hindered);
+        let held = oldest.filter(|oldest| *oldest < self.recent.begun());
+        self.held.store(held.unwrap_or(0), Ordering::Release);
         let ready = full && !hindered && is_short(copied);
         self.ready.store(ready, Ordering::Release);
         Ok(())
@@ -223,6 +217,10 @@ impl Journal {
     /// Copies the rows of the log once and syncs them. SQLite would do so only when nothing is left
     /// to copy, and that is while a commit waits.
     fn copy_once(&self) -> Result<(u32, u32)> {
+        let turn = self.writer()?;
+        self.readers.clear();
+        self.readers.renew(self.recent.begun());
+        drop(turn);
         let mut tries = 1;
         let done = loop {
             let checkpoint = self.checkpoint(&lock(&self.copier));
@@ -242,8 +240,8 @@ impl Journal {
         Ok(done)
     }
 
-    /// Slows down the commit that has the turn if the log grows faster than it can be copied. A
-    /// snapshot that holds it costs space and no time.
+    /// Slows down the next commit if the log grows faster than it can be copied. The copy may need
+    /// the turn to write meanwhile. A snapshot that holds the log costs space and no time.
     pub(crate) fn slow_down(&self) {
         let (frames, added) = {
             let work = lock(&self.work);
