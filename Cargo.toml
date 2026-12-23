@@ -87,3 +87,8 @@ required-features = ["fjall", "sqlite", "tools"]
 name = "reads"
 harness = false
 required-features = ["fjall", "sqlite"]
+
+[[bench]]
+name = "writer"
+harness = false
+required-features = ["fjall", "sqlite"]
