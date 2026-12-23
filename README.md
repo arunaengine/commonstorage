@@ -88,7 +88,7 @@ The words below bind every adapter. A caller may rely on them and on nothing els
 - Batches count as writes in this check. A database opened with `transactions(false)` skips the bookkeeping and
   refuses to start a transaction.
 - An open transaction holds back no other writer. Neither starting one nor starting a batch waits for a commit that is
-  being written to disk.
+  being written to disk. The keys of all later commits stay in memory until it ends.
 - Several threads may read in one transaction at the same time. It ends without a change when its last handle drops.
 
 ## Joined commits
