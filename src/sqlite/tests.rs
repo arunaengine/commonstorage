@@ -253,6 +253,47 @@ fn crowd_shares_connections() {
     assert_shows(&adapter.snapshot().unwrap(), &table, 9);
 }
 
+/// Snapshots, reads and scans overlap all the time, and yet the log starts again and again.
+#[test]
+fn restarts_beside_reads() {
+    let place = Place::new();
+    let adapter = place.adapter();
+    let table = table(&adapter);
+    put(&adapter, &table, 0, vec![0; 8_000]).unwrap();
+    let done = AtomicBool::new(false);
+    let lengths = std::thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| {
+                let mut open = VecDeque::new();
+                while !done.load(Ordering::Acquire) {
+                    open.push_back(adapter.snapshot().unwrap());
+                    // The next one is open before this one ends.
+                    open.drain(..open.len().saturating_sub(2));
+                    for snapshot in &open {
+                        let stored = Reader::get(snapshot, &table, &0_u32.to_be_bytes());
+                        assert!(stored.unwrap().is_some());
+                    }
+                    assert!(table.get(&0_u32.to_be_bytes()).unwrap().is_some());
+                    assert!(table.range(ALL).next().is_some());
+                }
+            });
+        }
+        let lengths = (0..6_000).map(|number| {
+            put(&adapter, &table, number % 50, vec![1; 8_000]).unwrap();
+            adapter.journal_bytes().unwrap()
+        });
+        let lengths: Vec<_> = lengths.collect();
+        done.store(true, Ordering::Release);
+        lengths
+    });
+    let restarts = lengths.windows(2).filter(|pair| pair[1] < pair[0]).count();
+    let longest = lengths.iter().max().unwrap() / LIMIT;
+    assert!(
+        restarts > 3,
+        "{restarts} restarts, {longest} times the limit"
+    );
+}
+
 /// Large values are read when a caller asks for them, from the state of their range.
 #[test]
 fn late_values_fit() {

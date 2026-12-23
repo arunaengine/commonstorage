@@ -24,6 +24,8 @@ const LOG_BYTES: u64 = 64 << 20;
 const LEAST_BYTES: u64 = 1 << 20;
 /// Tries to copy the log. The commit in the way of one needs some microseconds.
 const COPY_TRIES: usize = 1_000;
+/// Tries to copy the rest of a full log while all readers show the last commit.
+const MARK_TRIES: usize = 3;
 /// How long a commit waits for older snapshots at most, and only for a log of twice its limit.
 const PATIENCE: Duration = Duration::from_millis(100);
 /// Free pages that one step gives back. It holds up commits for some 16 milliseconds.
@@ -206,11 +208,17 @@ impl Journal {
         self.ready.store(false, Ordering::Release);
         self.readers.keep_clear(true);
         self.readers.clear();
-        // An error that endangers the commit has stopped all writes.
-        if let Ok((frames, copied)) = self.checkpoint(&copier)
-            && copied == frames
-        {
+        // SQLite notes only four places in the log where readers are. With more of them, those of
+        // the last commit may hold an older place until they begin again.
+        for _ in 0..MARK_TRIES {
+            // An error that endangers the commit has stopped all writes.
+            let Ok((frames, copied)) = self.checkpoint(&copier) else {
+                break;
+            };
             self.readers.renew(last);
+            if copied == frames {
+                break;
+            }
         }
         self.readers.keep_clear(false);
     }
