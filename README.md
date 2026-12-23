@@ -167,21 +167,22 @@ alive. They do no harm to the new database.
   reopened. Reads go on. `Database::is_refused` tells it without a write. Upkeep that a
   caller asked for refuses nothing by itself when it fails.
 
-## Snapshots and write log of SQLite
+## Rows, snapshots and write log of SQLite
 
-- The rows of the last commits also stay in memory, up to 16 MiB or a quarter of `journal_bytes`. A connection keeps its
-  state and its cache over them, and a reader takes from memory what was written since. A commit of more than a sixteenth
-  of that does not fit in, and the next readers begin in a new state. So does a `clear`.
-- A snapshot or transaction reads through a connection of its own. If many are open that these rows can complete, a
-  further one shares the connection of another, and their reads take turns. So hundreds of open transactions need few
-  connections, unless large commits come between them.
-- A log that has reached `journal_bytes`, or 64 MiB, starts again from its beginning with the next commit that finds no
-  snapshot from before the last commit. Snapshots that show the last commit do not matter. Until then new readers begin
-  in the state of the last commit.
-- Commits do not wait for snapshots, with one exception. If a log of twice its limit still finds older snapshots at every
-  commit, one commit waits for them, for 100 milliseconds at most. If that was in vain, the log has to double before
-  another commit waits.
-- A snapshot that stays open for long therefore costs disk space and not time. The log grows until it ends.
+- A commit writes its rows as one block, whichever keyspaces they belong to, and keeps them in memory. Later commits move
+  them into their tables, many at once in the order of their keys. An open file therefore holds the last rows twice for a
+  while, and the first layout of the file, which had no blocks, is brought to the present one when it is opened.
+- Rows gather in layers of 16 MiB, or of a quarter of `journal_bytes` if that is less. Two layers are usual and four are
+  the most, apart from what comes in while the first one is moved. `buffer_bytes` tells what they take.
+- A closed file has all rows in their tables. After a crash the next open moves the rest, which takes some 100 milliseconds.
+  So does a `clear`, a `compact` and a close, and commits wait meanwhile.
+- A snapshot or transaction reads through a connection of its own, which stays in its state and keeps its cache as long as the
+  rows in memory complete it. If many are open, a further one shares the connection of another, and their reads take turns.
+  So hundreds of open transactions need few connections.
+- Rows are moved once no open snapshot is older than they are, or when memory is full. Until then every reader can go on to a
+  later state of the file, and a log that has reached `journal_bytes`, or 64 MiB, starts again from its beginning.
+- Commits do not wait for snapshots. One that stays open while four layers fill up costs disk space and not time. The log
+  grows until it ends.
 
 ## Known faults of Fjall 3.1.13
 
@@ -209,15 +210,14 @@ The adapter for Fjall also keeps the rows that were written last where a read fi
 or a quarter of `cache_bytes` if that is more. Each row that is written costs a little for it. A database that was
 opened with `transactions(false)` does without.
 
-Three uses decide more than any option:
+Two uses decide more than any option:
 
 - Many keys are cheapest in one `get_many`, which reads them from one state with one turn on a connection.
 - A queue whose front is removed again and again should not be read from its beginning where `deletes_in_place` is false.
   Fjall passes every removed row, about half a microsecond each, until a compaction drops them. A scan that starts behind
   the last removed key passes none. If a queue cannot do that, it should have a keyspace of its own, which `compact`
-  frees in some 10 milliseconds. SQLite finds the first row in microseconds in any case.
-- Short commits let readers of SQLite stay in their state, see above. Many documents belong into one commit all the same,
-  since a commit costs more than the readers save.
+  frees in some 10 milliseconds. SQLite passes only the rows that were removed by the last commits, and when a scan passes
+  more than a thousand of them, they leave sooner.
 
 # Tools
 
@@ -266,7 +266,7 @@ they work with every adapter and from each to each.
 - The stored bytes of every key and value. This crate does not know what they mean, so numbers and records of a program
   stay in its own encoding. `keyspaces` limits an export to the names a caller chooses.
 - `export_sqlite` gives one file without others beside it. It has a table for each keyspace with the columns `key`,
-  `value` and `checksum`, and the table `keyspaces` with the name that belongs to each table. Any SQLite program opens
+  `value` and `checksum`, the table `keyspaces` with the name that belongs to each table, and an empty table `log`. Any SQLite program opens
   it. Its rows were compared like those of a copy.
 - That file is a complete database: put it into an empty folder as `database.sqlite`, and open the folder or give it to
   `migrate_database`. It keeps empty keyspaces and the sequence. Rows that another program changes in it have no valid
