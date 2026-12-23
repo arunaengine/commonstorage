@@ -23,6 +23,7 @@ use crate::config::{
 use crate::engine::{Engine, KeyBounds, Reader, Table};
 use crate::error::{Error, ErrorKind, Result};
 use crate::gate::{Gate, thread_number};
+use crate::memtables::Memtables;
 use crate::read::{Rows, value_size};
 use crate::write::KEY_BYTES;
 use crate::written::WrittenRows;
@@ -77,6 +78,7 @@ struct Open {
     /// Rows for reads of a state. It stays empty without transactions, since the rows of a commit
     /// then have to appear in their order.
     written: WrittenRows,
+    memtables: Memtables,
     /// Whether the name of a keyspace may not be on disk yet. Held while one is created.
     #[cfg(unix)]
     unsynced: Mutex<bool>,
@@ -164,6 +166,7 @@ impl Fjall {
             log: Arc::default(),
             states,
             written: WrittenRows::new(written),
+            memtables: Memtables::new()?,
             #[cfg(unix)]
             unsynced: Mutex::new(!options.read_only),
         })))
@@ -262,7 +265,19 @@ impl Fjall {
         // Closing the old one can take a while, so the lock ends before.
         let old = std::mem::replace(&mut states.lock().pin, pin);
         drop(old);
+        self.hold_memtables();
         Ok(())
+    }
+
+    /// Keeps Fjall from freeing a memtable by itself. A new one takes longer to fill up than the
+    /// pin lasts, and a small one is freed soon.
+    fn hold_memtables(&self) {
+        let tables = lock(&self.0.tables);
+        let active = |(id, rows): (&KeyspaceId, &Arc<Gate<fjall::Keyspace>>)| {
+            let active = rows.with(|rows| Ok(rows.tree.active_memtable()));
+            active.ok().map(|active| (*id, active))
+        };
+        (self.0.memtables).hold(tables.open.iter().filter_map(active));
     }
 }
 
@@ -366,6 +381,7 @@ impl Engine for Fjall {
         self.0.database.close();
         self.0.ranges.close();
         self.0.written.clear();
+        self.0.memtables.stop();
         synced
     }
 
@@ -541,7 +557,9 @@ impl FjallTable {
     /// Hands the rows in memory over to the threads of Fjall.
     fn rotate(&self) -> Result<()> {
         let rotate = |rows: &fjall::Keyspace| rows.rotate_memtable().map(drop);
-        self.rows.with(|rows| rotate(rows).map_err(named_error))
+        self.rows.with(|rows| rotate(rows).map_err(named_error))?;
+        self.database.hold_memtables();
+        Ok(())
     }
 
     fn rows_at(&self, sequence: u64, pin: Arc<fjall::Snapshot>, bounds: KeyBounds<'_>) -> Rows {

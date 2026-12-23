@@ -21,6 +21,8 @@ mod group;
 mod hash;
 mod keyspace;
 mod memory;
+#[cfg(feature = "fjall")]
+mod memtables;
 #[cfg(feature = "tools")]
 pub mod migrate;
 mod overlay;
