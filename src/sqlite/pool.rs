@@ -2,8 +2,8 @@
 //! Connections for reads. A snapshot keeps one for itself, every other read borrows one.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 
@@ -13,6 +13,11 @@ use crate::sqlite::errors::named_error;
 use crate::sqlite::files::{Files, Role};
 use crate::sqlite::numbers::Numbers;
 use crate::sqlite::table::TableInfo;
+
+/// Parts of the list of open snapshots, so that threads seldom wait for each other there.
+const PARTS: usize = 32;
+/// Pause between two looks at the snapshots that a commit waits for.
+const WAIT_POLL: Duration = Duration::from_millis(1);
 
 /// One state of the whole database, held by a read transaction on a connection of its own.
 #[derive(Clone)]
@@ -26,8 +31,15 @@ struct Pin {
 
 impl SqliteSnapshot {
     /// Pins the state of the last visible commit.
-    pub(crate) fn begin(state: &Arc<State>, idle: IdleConnection) -> Result<Self> {
-        let IdleConnection { connection, parked } = idle;
+    pub(crate) fn begin(state: &Arc<State>, start: Start) -> Result<Self> {
+        let IdleConnection { connection, parked } = match start {
+            Start::Idle(idle) => idle,
+            Start::Shared(open) if state.journal.numbers.is_last(open.sequence()) => {
+                return Ok(open);
+            }
+            // Something was committed since it was chosen.
+            Start::Shared(_) => state.pool.take()?,
+        };
         let fix = || fix_state(&connection);
         let stored = || read_sequence(&connection);
         let numbers = &state.journal.numbers;
@@ -100,33 +112,28 @@ impl Drop for Pin {
     }
 }
 
+/// What a snapshot begins with.
+pub(crate) enum Start {
+    Idle(IdleConnection),
+    /// An open snapshot, which serves as long as it shows the last commit.
+    Shared(SqliteSnapshot),
+}
+
 /// Idle connections for reads.
 pub(crate) struct Pool {
     files: Arc<Files>,
     idle: Mutex<Idle>,
     kept: usize,
-    open: Mutex<Open>,
-    /// Told of the end of a snapshot while a commit waits for it.
-    ended: Condvar,
+    open: [Part; PARTS],
 }
 
-/// The open snapshots.
+/// A part of the open snapshots. Threads that use different ones share no cache line.
 #[derive(Default)]
-struct Open {
-    /// By the number of its state and by its place in memory, so the oldest comes first.
-    pins: BTreeMap<(u64, usize), Weak<Pin>>,
-    awaited: bool,
-}
+#[repr(align(128))]
+struct Part(Mutex<Pins>);
 
-impl Open {
-    fn oldest(&self) -> Option<u64> {
-        self.pins.keys().next().map(|(sequence, _)| *sequence)
-    }
-
-    fn has_older(&self, last: u64) -> bool {
-        self.oldest().is_some_and(|oldest| oldest < last)
-    }
-}
+/// Open snapshots by the number of their state and their place in memory, the oldest first.
+type Pins = BTreeMap<(u64, usize), Weak<Pin>>;
 
 #[derive(Default)]
 struct Idle {
@@ -159,13 +166,12 @@ impl Pool {
             files,
             idle: Mutex::default(),
             kept: (cores * 2).max(8),
-            open: Mutex::default(),
-            ended: Condvar::new(),
+            open: Default::default(),
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, Idle> {
-        self.idle.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.idle)
     }
 
     /// An idle connection or a new one. It never waits for one to come back, since the caller
@@ -182,6 +188,25 @@ impl Pool {
                 Ok(IdleConnection { connection, parked })
             }
         }
+    }
+
+    /// What the next snapshot begins with. Opening a connection takes much longer than waiting
+    /// for a short read, so a crowd of snapshots with one state shares those that it has.
+    pub(crate) fn start(&self, numbers: &Numbers) -> Result<Start> {
+        let idle = self.lock().connections.pop();
+        let shared = || self.share(numbers.last()?).map(Start::Shared);
+        match idle.map(Start::Idle).or_else(shared) {
+            Some(start) => Ok(start),
+            None => self.take().map(Start::Idle),
+        }
+    }
+
+    /// The open snapshot of the commit `last` that the fewest share, if there are many.
+    fn share(&self, last: u64) -> Option<SqliteSnapshot> {
+        let pins = self.shown(last);
+        let many = pins.len() >= self.kept / 2;
+        let least = pins.into_iter().min_by_key(Arc::strong_count);
+        least.filter(|_| many).map(SqliteSnapshot)
     }
 
     /// Keeps a connection for the next read, unless its last one failed.
@@ -209,51 +234,63 @@ impl Pool {
         self.lock().clears = clears;
     }
 
-    fn open(&self) -> MutexGuard<'_, Open> {
-        self.open.lock().unwrap_or_else(PoisonError::into_inner)
+    /// The open snapshots that have the one at `place` among them.
+    fn part(&self, place: usize) -> MutexGuard<'_, Pins> {
+        lock(&self.open[place / size_of::<Pin>() % PARTS].0)
     }
 
     fn enter(&self, pin: &Arc<Pin>) {
-        let place = (pin.sequence, Arc::as_ptr(pin).addr());
-        self.open().pins.insert(place, Arc::downgrade(pin));
+        let place = Arc::as_ptr(pin).addr();
+        let pins = &mut self.part(place);
+        pins.insert((pin.sequence, place), Arc::downgrade(pin));
     }
 
     fn leave(&self, pin: &Pin) {
-        let mut open = self.open();
-        open.pins
-            .remove(&(pin.sequence, std::ptr::from_ref(pin).addr()));
-        if open.awaited {
-            self.ended.notify_all();
-        }
+        let place = std::ptr::from_ref(pin).addr();
+        self.part(place).remove(&(pin.sequence, place));
     }
 
-    /// The number of the oldest open snapshot, or zero without one.
-    pub(crate) fn oldest(&self) -> u64 {
-        self.open().oldest().unwrap_or(0)
+    /// Connections that open snapshots hold.
+    #[cfg(test)]
+    pub(crate) fn open_connections(&self) -> usize {
+        self.open.iter().map(|part| lock(&part.0).len()).sum()
+    }
+
+    /// The number of the oldest open snapshot.
+    pub(crate) fn oldest(&self) -> Option<u64> {
+        let first = |part: &Part| lock(&part.0).keys().next().copied();
+        let oldest = self.open.iter().filter_map(first).min();
+        oldest.map(|(sequence, _)| sequence)
     }
 
     /// Whether every open snapshot shows the commit `last`. Waits up to `patience` for the end
     /// of older ones.
     pub(crate) fn outlast(&self, last: u64, patience: Duration) -> bool {
-        let mut open = self.open();
-        if patience > Duration::ZERO && open.has_older(last) {
-            open.awaited = true;
-            let older = |open: &mut Open| open.has_older(last);
-            let waited = self.ended.wait_timeout_while(open, patience, older);
-            open = waited.unwrap_or_else(PoisonError::into_inner).0;
-            open.awaited = false;
+        let start = Instant::now();
+        while self.oldest().is_some_and(|oldest| oldest < last) {
+            if start.elapsed() >= patience {
+                return false;
+            }
+            std::thread::sleep(WAIT_POLL);
         }
-        !open.has_older(last)
+        true
+    }
+
+    /// The open snapshots of the commit `last`, which is the last.
+    fn shown(&self, last: u64) -> Vec<Arc<Pin>> {
+        let mut pins = Vec::new();
+        for part in &self.open {
+            let part = lock(&part.0);
+            let shown = part.range((last, 0)..);
+            pins.extend(shown.filter_map(|(_, pin)| pin.upgrade()));
+        }
+        pins
     }
 
     /// Lets the open snapshots of the last commit do without the log, which is copied. The
     /// caller has the turn to write, so that they still show the same.
     pub(crate) fn renew(&self, last: u64) {
-        let pins: Vec<_> = (self.open().pins.range((last, 0)..))
-            .filter_map(|(_, pin)| pin.upgrade())
-            .collect();
-        // One that ends meanwhile takes the lock again.
-        for pin in pins {
+        for pin in self.shown(last) {
             pin.renew();
         }
     }
@@ -280,6 +317,10 @@ impl Pool {
         self.give(idle);
         Ok(value)
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Ends the state that `connection` is in and fixes the present one.

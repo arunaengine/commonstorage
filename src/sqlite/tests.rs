@@ -226,6 +226,33 @@ fn many_snapshots_stay() {
     }
 }
 
+/// Snapshots of one state share connections when there are many, and each shows its own state.
+#[test]
+fn crowd_shares_connections() {
+    const CROWD: usize = 1_000;
+    let place = Place::new();
+    let adapter = place.adapter();
+    let table = table(&adapter);
+    let crowds: Vec<Vec<_>> = (0..3)
+        .map(|number| {
+            put_long(&adapter, &table, number);
+            (0..CROWD).map(|_| adapter.snapshot().unwrap()).collect()
+        })
+        .collect();
+    let connections = adapter.0.pool.open_connections();
+    assert!(connections < CROWD, "{connections} connections");
+    put_long(&adapter, &table, 9);
+    for (number, crowd) in (0..).zip(crowds) {
+        let sequence = crowd[0].sequence();
+        for snapshot in crowd {
+            assert_eq!(snapshot.sequence(), sequence);
+            assert_shows(&snapshot, &table, number);
+        }
+    }
+    assert_eq!(adapter.0.pool.open_connections(), 0);
+    assert_shows(&adapter.snapshot().unwrap(), &table, 9);
+}
+
 /// Large values are read when a caller asks for them, from the state of their range.
 #[test]
 fn late_values_fit() {
@@ -773,8 +800,7 @@ fn ended_snapshot_fails() {
     let adapter = place.adapter();
     let table = table(&adapter);
     put(&adapter, &table, 1, vec![1]).unwrap();
-    let connection = adapter.0.pool.take().unwrap();
-    let snapshot = SqliteSnapshot::begin(&adapter.0, connection).unwrap();
+    let snapshot = adapter.snapshot().unwrap();
     let end = |connection: &Connection| run(connection, "ROLLBACK");
     snapshot.read_table(&table.info, (), end).unwrap();
     put(&adapter, &table, 1, vec![2]).unwrap();

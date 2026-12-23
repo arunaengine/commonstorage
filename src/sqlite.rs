@@ -102,7 +102,7 @@ impl State {
     }
 
     fn snapshot(self: &Arc<Self>) -> Result<SqliteSnapshot> {
-        SqliteSnapshot::begin(self, self.pool.take()?)
+        SqliteSnapshot::begin(self, self.pool.start(&self.journal.numbers)?)
     }
 
     /// Transactions need not know of it, since none conflicts with it. It takes turns with the
@@ -190,8 +190,8 @@ impl Engine for Sqlite {
 
     fn transaction(&self) -> Result<Self::Transaction> {
         // Taken before the commit log is locked, since opening a connection takes a while.
-        let connection = self.0.pool.take()?;
-        Buffered::begin(self, || SqliteSnapshot::begin(&self.0, connection))
+        let start = self.0.pool.start(&self.0.journal.numbers)?;
+        Buffered::begin(self, || SqliteSnapshot::begin(&self.0, start))
     }
 
     fn sync(&self, durability: Durability) -> Result<()> {

@@ -183,7 +183,7 @@ impl Journal {
         // Without a snapshot in the way it has copied all frames that it has found.
         let hindered = frames.saturating_sub(copied) > self.limit / 4;
         let held = if full && hindered {
-            self.readers.oldest()
+            self.readers.oldest().unwrap_or(0)
         } else {
             0
         };

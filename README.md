@@ -149,8 +149,10 @@ their order and answers each of them, as if each had committed alone after the a
   reopened. Reads go on. `Database::is_refused` tells it without a write. Upkeep that a
   caller asked for refuses nothing by itself when it fails.
 
-## Write log of SQLite
+## Snapshots and write log of SQLite
 
+- A snapshot or transaction reads through a connection of its own. If many are open that show the last commit, a further
+  one shares the connection of another, and their reads take turns.
 - A log that has reached `journal_bytes`, or 64 MiB, starts again from its beginning with the next commit that finds no
   snapshot from before the last commit. Snapshots that show the last commit do not matter.
 - Commits do not wait for snapshots, with one exception. If a log of twice its limit still finds older snapshots at every
