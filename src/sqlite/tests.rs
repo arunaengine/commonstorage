@@ -1227,6 +1227,32 @@ fn close_awaits_reads() {
     assert_eq!(refused.kind(), ErrorKind::Closed);
 }
 
+/// A close also waits for a connection that is just being opened.
+#[test]
+fn close_awaits_opening() {
+    let place = Place::new();
+    let adapter = place.adapter();
+    let closer = adapter.clone();
+    let (first_tx, first) = mpsc::channel();
+    let hook = move || {
+        let (seen_tx, seen) = mpsc::channel();
+        let closing = std::thread::spawn(move || {
+            let waits_tx = seen_tx.clone();
+            let waits = move || waits_tx.send("waits").unwrap();
+            PAUSE.set(Some(("waiting", Box::new(waits))));
+            Engine::close(&closer).unwrap();
+            let _ = seen_tx.send("closed");
+        });
+        first_tx.send((seen.recv().unwrap(), closing)).unwrap();
+    };
+    PAUSE.set(Some(("opening", Box::new(hook))));
+    let refused = adapter.0.pool.take().map(drop).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Closed);
+    let (first, closing) = first.try_recv().unwrap();
+    closing.join().unwrap();
+    assert_eq!(first, "waits");
+}
+
 /// A close that cannot move the last rows tells it, frees the folder all the same and loses none.
 #[test]
 fn failed_close_told() {

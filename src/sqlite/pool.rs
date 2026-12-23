@@ -262,16 +262,23 @@ impl Pool {
     /// An idle connection or a new one. It never waits for one to come back, since the caller
     /// may be the thread that has to end the snapshots that hold them.
     pub(crate) fn take(&self) -> Result<IdleConnection> {
+        // Before the look at the idle ones, so that a close waits for it or is found here.
+        let using = Arc::clone(&self.using);
         match self.pop() {
             Some(idle) => Ok(idle),
             None if self.is_closed() => Err(Error::closed()),
             None => {
+                #[cfg(test)]
+                pause("opening");
                 let connection = ReadConnection {
                     connection: self.files.connect(Role::Reader)?,
-                    _using: Arc::clone(&self.using),
+                    _using: using,
                 };
                 // Loads the names of all tables now, and not while the caller holds a lock.
                 read_sequence(&connection)?;
+                if self.is_closed() {
+                    return Err(Error::closed());
+                }
                 let parked = None;
                 Ok(IdleConnection { connection, parked })
             }
@@ -397,6 +404,8 @@ impl Pool {
         }
         // Whoever has one in hand finds the note above soon.
         while Arc::strong_count(&self.using) > 1 {
+            #[cfg(test)]
+            pause("waiting");
             std::thread::sleep(WAIT_POLL);
         }
     }
