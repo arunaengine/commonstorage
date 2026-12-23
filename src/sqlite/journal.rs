@@ -5,7 +5,6 @@
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
-use std::time::Duration;
 
 use rusqlite::config::DbConfig;
 use rusqlite::wal::CheckpointMode;
@@ -14,24 +13,22 @@ use rusqlite::{Connection, DEFAULT_NAME, ErrorCode};
 use crate::config::Durability;
 use crate::error::{Error, ErrorKind, Result};
 use crate::sqlite::errors::{is_lost_sync, named_error};
-use crate::sqlite::numbers::Numbers;
 use crate::sqlite::pool::Pool;
 use crate::sqlite::recent::Recent;
 use crate::sqlite::writer::{WriteConnection, WriterTurn};
 
 /// Bytes of one page in the log with its header.
-const FRAME_BYTES: u64 = 4096 + 24;
+const FRAME_BYTES: u64 = PAGE_BYTES as u64 + 24;
+const PAGE_BYTES: usize = 4096;
 const LOG_BYTES: u64 = 64 << 20;
 const LEAST_BYTES: u64 = 1 << 20;
-/// Bytes of the last commits that stay in memory, unless the log is so small that readers of an
-/// older state would hold it.
+/// Bytes of the last commits that gather in memory before their rows move to the tables, unless
+/// the log is small.
 const RECENT_BYTES: u64 = 16 << 20;
 /// Tries to copy the log. The commit in the way of one needs some microseconds.
 const COPY_TRIES: usize = 1_000;
-/// Tries to copy the rest of a full log while all readers show the last commit.
+/// Tries to copy the rest of a full log while no reader needs an older state.
 const MARK_TRIES: usize = 3;
-/// How long a commit waits for older snapshots at most, and only for a log of twice its limit.
-const PATIENCE: Duration = Duration::from_millis(100);
 /// Free pages that one step gives back. It holds up commits for some 16 milliseconds.
 pub(crate) const VACUUM_PAGES: i64 = 1000;
 
@@ -45,7 +42,6 @@ pub(crate) struct Journal {
     writer: Mutex<WriteConnection>,
     /// Idle readers, which may be in an old state that needs the log.
     readers: Arc<Pool>,
-    pub(crate) numbers: Numbers,
     pub(crate) recent: Recent,
     /// Set by a write or sync with an unknown outcome. Nothing is written after it.
     broken: AtomicBool,
@@ -57,9 +53,6 @@ pub(crate) struct Journal {
     ready: AtomicBool,
     /// The oldest snapshot when one kept a full log from being copied, or zero.
     held: AtomicU64,
-    /// Commits that have waited for snapshots.
-    #[cfg(test)]
-    pub(crate) waits: AtomicU64,
     work: Mutex<Work>,
     wake: Condvar,
 }
@@ -71,13 +64,6 @@ struct Work {
     frames: u32,
     /// Frames at which the log is copied next.
     due: u32,
-    /// Frames from which a commit waits for older snapshots.
-    patient: u32,
-    /// The commit and the frames since which new readers show the last commit from the file, so
-    /// that a full log can start again.
-    paused: Option<(u64, u32)>,
-    /// The snapshot that stayed open for so long that this was in vain.
-    vain: u64,
     grown: bool,
     asked: bool,
     stopped: bool,
@@ -89,23 +75,20 @@ impl Journal {
     pub(crate) fn new(
         file: File,
         copier: Connection,
-        writer: Connection,
+        writer: WriteConnection,
         readers: Arc<Pool>,
         bytes: Option<u64>,
     ) -> Result<Self> {
         let bytes = bytes.unwrap_or(LOG_BYTES).max(LEAST_BYTES);
         let limit = u32::try_from(bytes / FRAME_BYTES).unwrap_or(u32::MAX);
-        writer
+        (writer.connection())
             .pragma_update(None, "journal_size_limit", bytes.min(1 << 40) as i64)
             .map_err(named_error)?;
         let work = Work {
             due: limit / 2,
-            patient: limit.saturating_mul(2),
             ..Work::default()
         };
-        let writer = WriteConnection::new(writer)?;
         Ok(Self {
-            numbers: Numbers::new(writer.sequence()),
             recent: Recent::new(writer.sequence(), (bytes / 4).min(RECENT_BYTES) as usize),
             file: RwLock::new(Some(file)),
             syncing: Mutex::default(),
@@ -117,8 +100,6 @@ impl Journal {
             limit,
             ready: AtomicBool::new(false),
             held: AtomicU64::new(0),
-            #[cfg(test)]
-            waits: AtomicU64::new(0),
             work: Mutex::new(work),
             wake: Condvar::new(),
         })
@@ -194,7 +175,10 @@ impl Journal {
     /// Copies rows from the log into the database file as far as no snapshot needs the old
     /// ones. Commits and reads go on meanwhile.
     pub(crate) fn copy(&self) -> Result<()> {
+        let turn = self.writer()?;
         self.readers.clear();
+        self.readers.renew(self.recent.begun());
+        drop(turn);
         let mut tries = 1;
         let (frames, copied) = loop {
             let checkpoint = self.checkpoint(&lock(&self.copier));
@@ -216,33 +200,16 @@ impl Journal {
             0
         };
         self.held.store(held, Ordering::Release);
-        if full {
-            self.pause_readers(frames, held);
-        }
         self.ready.store(full && !hindered, Ordering::Release);
         Ok(())
     }
 
-    /// Only readers of the last commit let a full log start again, so new ones begin there, unless
-    /// the snapshot `held` has been in the way for too long.
-    fn pause_readers(&self, frames: u32, held: u64) {
-        let mut work = lock(&self.work);
-        match work.paused {
-            None if held == 0 || held != work.vain => {
-                work.paused = Some((self.numbers.last(), frames));
-            }
-            Some((since, start)) if (1..since).contains(&held) && frames >= start + self.limit => {
-                (work.paused, work.vain) = (None, held);
-            }
-            _ => {}
-        }
-        self.recent.pause(work.paused.is_some());
-    }
-
     /// Lets the commit that has the turn start a full log from its beginning. That takes the
-    /// rest of the copy, and no open snapshot from before the commit `last`, which is the last.
-    pub(crate) fn start_again(&self, last: u64) {
-        if !self.ready.load(Ordering::Acquire) || !self.outlasts(last) {
+    /// rest of the copy, and no open snapshot that is older than rows in the tables.
+    pub(crate) fn start_again(&self) {
+        let begun = self.recent.begun();
+        let is_older = |oldest| oldest < begun;
+        if !self.ready.load(Ordering::Acquire) || self.oldest_reader().is_some_and(is_older) {
             return;
         }
         // While the thread copies the log, a later commit has less to do.
@@ -253,14 +220,14 @@ impl Journal {
         self.ready.store(false, Ordering::Release);
         self.readers.keep_clear(true);
         self.readers.clear();
-        // SQLite notes only four places in the log where readers are. With more of them, those of
-        // the last commit may hold an older place until they begin again.
+        // Readers that began before the copy hold a place in the log until they begin again.
+        self.readers.renew(begun);
         for _ in 0..MARK_TRIES {
             // An error that endangers the commit has stopped all writes.
             let Ok((frames, copied)) = self.checkpoint(&copier) else {
                 break;
             };
-            self.readers.renew(last);
+            self.readers.renew(begun);
             if copied == frames {
                 break;
             }
@@ -268,28 +235,15 @@ impl Journal {
         self.readers.keep_clear(false);
     }
 
-    /// Whether no snapshot is older than the last commit. Waiting for one may be in vain, so the
-    /// log has to double before the next commit does so.
-    fn outlasts(&self, last: u64) -> bool {
-        if self.readers.outlast(last, Duration::ZERO) {
-            return true;
-        }
-        let mut work = lock(&self.work);
-        if work.frames < work.patient {
-            return false;
-        }
-        work.patient = work.frames.saturating_mul(2);
-        drop(work);
-        #[cfg(test)]
-        self.waits.fetch_add(1, Ordering::SeqCst);
-        self.readers.outlast(last, PATIENCE)
+    /// The commit that the oldest open snapshot shows.
+    pub(crate) fn oldest_reader(&self) -> Option<u64> {
+        self.readers.oldest()
     }
 
     /// Copies what it can without waiting for anyone, and returns the frames of the log and how
     /// many of them are copied.
     fn checkpoint(&self, copier: &Connection) -> Result<(u32, u32)> {
         self.check()?;
-        let _copying = self.numbers.expect_sync();
         let count = |frames| u32::try_from(frames).unwrap_or(0);
         match copier.wal_checkpoint_v2(DEFAULT_NAME, CheckpointMode::PASSIVE) {
             Ok((frames, copied)) => Ok((count(frames), count(copied))),
@@ -311,7 +265,9 @@ impl Journal {
         let copier = lock(&self.copier);
         let count =
             |name| -> Result<i64> { copier.pragma_query_one(None, name).map_err(named_error) };
-        let free = count("freelist_count")?;
+        // The next blocks take the pages of the last ones.
+        let blocks = (self.recent.limit() / PAGE_BYTES * 4) as i64;
+        let free = count("freelist_count")? - blocks;
         Ok(free > VACUUM_PAGES && free > count("page_count")? / 4)
     }
 
@@ -366,9 +322,6 @@ impl Journal {
         let mut work = lock(&self.work);
         if frames < work.frames {
             work.due = self.limit / 2;
-            work.patient = self.limit.saturating_mul(2);
-            (work.paused, work.vain) = (None, 0);
-            self.recent.pause(false);
         }
         work.frames = frames;
         if frames >= work.due {
@@ -409,6 +362,8 @@ impl Journal {
     /// Closes all connections, the writer last, since the last connection empties the log. Those
     /// who use one finish before. The thread of the log has ended.
     pub(crate) fn close(&self) -> Result<()> {
+        // The closed file has its rows in the tables only. If that fails, the next open does it.
+        let _ = self.writer().and_then(|mut turn| turn.settle());
         if self.closed.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
@@ -419,9 +374,6 @@ impl Journal {
             // The last connection would sync a log with a hole and then copy it.
             let keep = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
             let _ = writer.connection().set_db_config(keep, true);
-        } else {
-            // Without it the numbers go on from the stored bound.
-            let _ = writer.store_sequence();
         }
         drop((self.file.write().unwrap_or_else(PoisonError::into_inner)).take());
         // An empty database in memory takes the place of each connection.

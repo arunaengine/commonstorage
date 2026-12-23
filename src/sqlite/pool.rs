@@ -1,27 +1,29 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Connections for reads. Each stays in its state for as long as the rows of the last commits
-//! complete it, and snapshots share those that are left when there are many.
+//! Connections for reads. Each stays in its state for as long as the rows in memory complete it,
+//! and snapshots share those that are left when there are many.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rusqlite::Connection;
 
 use crate::error::{Error, ErrorKind, Result};
+#[cfg(test)]
+use crate::gate::pause;
 use crate::gate::thread_number;
 use crate::sqlite::State;
 use crate::sqlite::errors::named_error;
 use crate::sqlite::files::{Files, Role};
-use crate::sqlite::recent::View;
+use crate::sqlite::recent::{Base, View};
 use crate::sqlite::table::TableInfo;
 
 /// Parts of the list of open snapshots, so that threads seldom wait for each other there.
 const PARTS: usize = 32;
 /// Connections that the snapshots of one layer may have when all others are in use.
 const FEW: usize = 4;
-/// Pause between two looks at the snapshots that a commit waits for.
+/// Pause between two looks at the reads that a close waits for.
 const WAIT_POLL: Duration = Duration::from_millis(1);
 
 /// One state of the whole database: the older one that a connection holds, and what the commits
@@ -36,34 +38,48 @@ pub(crate) struct SqliteSnapshot {
 pub(crate) struct Pin {
     state: Arc<State>,
     connection: Mutex<Option<ReadConnection>>,
-    /// The number of the state that the connection shows.
+    /// What the tables have in the state of the connection.
+    base: Base,
+    /// The number of its first snapshot. Those that share it are later.
     sequence: u64,
 }
 
 impl SqliteSnapshot {
     /// Shows the last visible commit.
     pub(crate) fn begin(state: &Arc<State>, start: Start) -> Result<Self> {
-        let numbers = &state.journal.numbers;
-        let mut view = state.journal.recent.view(numbers);
+        let recent = &state.journal.recent;
         let IdleConnection { connection, parked } = match start {
             Start::Idle(idle) => idle,
-            Start::Shared(pin) if view.completes(pin.sequence) => return Ok(Self { pin, view }),
-            // Too much was committed since it was chosen.
-            Start::Shared(_) => state.pool.take()?,
-        };
-        let sequence = match parked.filter(|sequence| view.completes(*sequence)) {
-            Some(sequence) => sequence,
-            None => {
-                let fix = || fix_state(&connection);
-                let stored = || read_sequence(&connection);
-                view.sequence = numbers.of_state(fix, stored)?;
-                view.sequence
+            Start::Shared(pin) => {
+                let view = recent.view();
+                if view.completes(pin.base) {
+                    return Ok(Self { pin, view });
+                }
+                #[cfg(test)]
+                pause("shared");
+                // Its rows have left memory since it was chosen.
+                state.pool.take()?
             }
+        };
+        // The layers are looked at after the state of the connection has begun, so that they show
+        // every commit whose rows the tables may have there.
+        let mut view = recent.view();
+        let mut parked = parked.filter(|base| view.completes(*base));
+        let base = loop {
+            if let Some(base) = parked {
+                break base;
+            }
+            let _held = recent.hold();
+            let base = recent.base();
+            fix_state(&connection)?;
+            view = recent.view();
+            parked = Some(base).filter(|base| view.completes(*base));
         };
         let pin = Arc::new(Pin {
             state: Arc::clone(state),
             connection: Mutex::new(Some(connection)),
-            sequence,
+            base,
+            sequence: view.sequence,
         });
         state.pool.enter(&pin);
         // A close has either found it there or is found here.
@@ -78,9 +94,16 @@ impl SqliteSnapshot {
         self.view.sequence
     }
 
-    /// The number of the state in the file that the connection shows.
-    pub(crate) fn base(&self) -> u64 {
-        self.pin.sequence
+    /// Lets another snapshot begin as one that shares this connection.
+    #[cfg(test)]
+    pub(crate) fn shared(&self) -> Start {
+        Start::Shared(Arc::clone(&self.pin))
+    }
+
+    /// The last commit up to which the tables have all rows in the state of the connection.
+    #[cfg(test)]
+    pub(crate) fn moved(&self) -> u64 {
+        self.pin.base.moved
     }
 
     /// Runs `read` on the rows of `table` in the older state, or answers `absent` when the table
@@ -91,7 +114,7 @@ impl SqliteSnapshot {
         absent: T,
         read: impl FnOnce(&Connection) -> Result<T>,
     ) -> Result<T> {
-        if table.id > self.pin.sequence {
+        if table.id > self.pin.base.last {
             return Ok(absent);
         }
         let connection = self.pin.connection.lock();
@@ -114,14 +137,14 @@ impl Pin {
         connection.unwrap_or_else(PoisonError::into_inner).take()
     }
 
-    /// Begins its state again, which has to be the present one still. If the log is copied as a
-    /// whole by now, the state needs only the database file from then on.
+    /// Begins its state again, while nobody writes and no row was moved that its snapshots do not
+    /// show. If the log is copied as a whole by now, it needs only the database file then.
     fn renew(&self) {
         let connection = self.connection.lock();
         let mut connection = connection.unwrap_or_else(PoisonError::into_inner);
         let failed = |open: &ReadConnection| !open.is_autocommit() && fix_state(open).is_err();
         if connection.as_ref().is_some_and(failed) {
-            // It could show a later state from now on, so its reads have to fail.
+            // It could show later rows from now on, so its reads have to fail.
             *connection = None;
         }
     }
@@ -130,8 +153,8 @@ impl Pin {
 impl Drop for Pin {
     fn drop(&mut self) {
         if let Some(connection) = self.take() {
-            // The next reader gets this state as it is if the rows of later commits complete it.
-            let parked = (!connection.is_autocommit()).then_some(self.sequence);
+            // The next reader gets this state as it is if the rows in memory complete it.
+            let parked = (!connection.is_autocommit()).then_some(self.base);
             self.state.pool.give(IdleConnection { connection, parked });
         }
         self.state.pool.leave(self);
@@ -180,7 +203,7 @@ impl std::ops::Deref for ReadConnection {
     }
 }
 
-/// Open snapshots by the number of their state and their place in memory, the oldest first.
+/// Open connections by the number of their first snapshot and their place in memory.
 type Pins = BTreeMap<(u64, usize), Weak<Pin>>;
 
 #[derive(Default)]
@@ -192,8 +215,8 @@ struct Idle {
 
 pub(crate) struct IdleConnection {
     pub(crate) connection: ReadConnection,
-    /// The number of the state in which the connection still is.
-    pub(crate) parked: Option<u64>,
+    /// What the tables have in the state in which the connection still is.
+    pub(crate) parked: Option<Base>,
 }
 
 impl IdleConnection {
@@ -267,14 +290,13 @@ impl Pool {
         for part in &self.open {
             let part = lock(&part.0);
             open += part.len();
-            let pins = part
-                .iter()
-                .filter(|((sequence, _), _)| view.completes(*sequence));
-            fitting.extend(pins.filter_map(|(_, pin)| pin.upgrade()));
+            // One of them may end here, which takes the lock of its part.
+            let pins: Vec<_> = part.values().filter_map(Weak::upgrade).collect();
+            drop(part);
+            fitting.extend(pins.into_iter().filter(|pin| view.completes(pin.base)));
         }
         let many = if open < self.kept { self.kept / 2 } else { FEW };
         let many = fitting.len() >= many;
-        // One of them may end here, which takes the lock of its part.
         let least = fitting.into_iter().min_by_key(Arc::strong_count);
         least.filter(|_| many)
     }
@@ -322,13 +344,9 @@ impl Pool {
     }
 
     /// Connections that open snapshots hold.
+    #[cfg(test)]
     pub(crate) fn open_connections(&self) -> usize {
         self.open.iter().map(|part| lock(&part.0).len()).sum()
-    }
-
-    /// Whether snapshots hold so many that others of the same state share them.
-    pub(crate) fn has_crowd(&self) -> bool {
-        self.open_connections() >= self.kept / 2
     }
 
     /// The number of the oldest open snapshot.
@@ -338,35 +356,19 @@ impl Pool {
         oldest.map(|(sequence, _)| sequence)
     }
 
-    /// Whether every open snapshot shows the commit `last`. Waits up to `patience` for the end
-    /// of older ones.
-    pub(crate) fn outlast(&self, last: u64, patience: Duration) -> bool {
-        let start = Instant::now();
-        while self.oldest().is_some_and(|oldest| oldest < last) {
-            if start.elapsed() >= patience {
-                return false;
-            }
-            std::thread::sleep(WAIT_POLL);
-        }
-        true
-    }
-
-    /// The open snapshots of the commit `last`, which is the last.
-    fn shown(&self, last: u64) -> Vec<Arc<Pin>> {
-        let mut pins = Vec::new();
+    /// Lets connections of snapshots that show the commit `least` begin the present state of the
+    /// file. The tables have no row of a later commit, and the caller has the turn to write, so
+    /// they still show the same.
+    pub(crate) fn renew(&self, least: u64) {
         for part in &self.open {
             let part = lock(&part.0);
-            let shown = part.range((last, 0)..);
-            pins.extend(shown.filter_map(|(_, pin)| pin.upgrade()));
-        }
-        pins
-    }
-
-    /// Lets the open snapshots of the last commit do without the log, which is copied. The
-    /// caller has the turn to write, so that they still show the same.
-    pub(crate) fn renew(&self, last: u64) {
-        for pin in self.shown(last) {
-            pin.renew();
+            let pins = part
+                .range((least, 0)..)
+                .filter_map(|(_, pin)| pin.upgrade());
+            // One of them may end here, which takes the lock of its part.
+            let pins: Vec<_> = pins.collect();
+            drop(part);
+            pins.iter().for_each(|pin| pin.renew());
         }
     }
 
