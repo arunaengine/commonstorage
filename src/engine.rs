@@ -5,7 +5,7 @@ use std::ops::Bound;
 
 use byteview::ByteView;
 
-use crate::changes::{KeyspaceId, Writes};
+use crate::changes::KeyspaceId;
 use crate::config::{Durability, KeyspaceOptions, Strengths};
 use crate::database::Shared;
 use crate::error::Result;
@@ -33,14 +33,6 @@ pub(crate) trait Engine: Clone + Send + Sync + 'static {
     /// A batch that open transactions notice when they check for conflicts.
     fn batch(&self) -> Result<Self::Batch>;
     fn transaction(&self) -> Result<Self::Transaction>;
-    /// Commits many sorted rows of one keyspace, in a way that holds up others less if the
-    /// database has one.
-    fn commit_sorted(
-        &self,
-        writes: Writes<Self::Keyspace>,
-        durability: Durability,
-        owner: &Shared,
-    ) -> Result<()>;
     fn sync(&self, durability: Durability) -> Result<()>;
     /// Syncs what was committed and ends the database for all its handles, also when the sync
     /// fails. The caller has the lead. Whoever comes later gets an error.

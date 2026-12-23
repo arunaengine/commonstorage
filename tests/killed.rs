@@ -24,8 +24,6 @@ const ROWS: u64 = 20;
 /// Documents after which the row of one in the queue is removed again.
 const QUEUED: u64 = 50;
 const MEMBERS: usize = 40;
-/// Sorted rows that are written again and again beside the documents, enough for a way of their own.
-const SORTED: u32 = 21_000;
 const ROUNDS: usize = 14;
 /// Commits that the child confirms before it is killed. It dies while it opens after none.
 const CONFIRMED: [usize; 7] = [9, 0, 25, 2, 50, 0, 3];
@@ -41,8 +39,6 @@ struct Store {
     order: Keyspace,
     queue: Keyspace,
     counters: Keyspace,
-    /// Every row holds the number of the commit that wrote them all.
-    sorted: Keyspace,
 }
 
 impl Store {
@@ -61,7 +57,6 @@ impl Store {
             order: open("order".to_owned()),
             queue: open("queue".to_owned()),
             counters: open("counters".to_owned()),
-            sorted: open("sorted".to_owned()),
             database,
         }
     }
@@ -94,20 +89,6 @@ impl Store {
         if let Some(old) = place.checked_sub(QUEUED) {
             member.remove(&self.queue, old.to_be_bytes());
         }
-    }
-
-    /// The number that all sorted rows hold, or zero without rows.
-    fn sorted(&self) -> u64 {
-        let mut stored = pairs(self.sorted.iter()).map(|(_, value)| number(&value));
-        let Some(first) = stored.next() else {
-            return 0;
-        };
-        assert_eq!(
-            1 + stored.filter(|other| *other == first).count(),
-            SORTED as usize
-        );
-        assert_eq!(self.sorted.iter().count(), SORTED as usize);
-        first
     }
 
     /// Checks that the database holds the first commits as a whole and nothing else, and returns
@@ -212,7 +193,7 @@ fn writes_until_killed() {
         "sync" => Durability::SyncData,
         _ => Durability::Buffer,
     };
-    confirm("commit", 0);
+    confirm(0);
     let store = Store::open(kind, parts.next().unwrap().as_ref());
     let mut placed = store.count(&store.database.snapshot());
     // A document that was filled but not committed leaves its number unused.
@@ -228,17 +209,6 @@ fn writes_until_killed() {
                 }
             });
         }
-        let store = &store;
-        scope.spawn(move || {
-            let mut number = store.sorted();
-            loop {
-                number += 1;
-                let row = |key: u32| (key.to_be_bytes().into(), Some(number.to_be_bytes().into()));
-                let rows = (0..SORTED).map(row);
-                store.sorted.commit_sorted(rows, durability).unwrap();
-                confirm("sorted", number);
-            }
-        });
         loop {
             let mut group = vec![waiting.recv().unwrap()];
             group.extend(waiting.try_iter().take(MEMBERS - 1));
@@ -252,14 +222,14 @@ fn writes_until_killed() {
                     });
             assert!(answers.iter().all(Result::is_ok), "{answers:?}");
             placed += documents.len() as u64;
-            confirm("commit", placed);
+            confirm(placed);
         }
     });
 }
 
-fn confirm(kind: &str, number: u64) {
+fn confirm(placed: u64) {
     let mut out = std::io::stdout().lock();
-    writeln!(out, "confirmed {kind} {number}")
+    writeln!(out, "confirmed {placed}")
         .and_then(|()| out.flush())
         .unwrap();
 }
@@ -274,14 +244,14 @@ impl Drop for Running {
     }
 }
 
-/// Starts the child, kills it in the middle of the commit after some others, and returns how many
-/// documents and which sorted rows it had confirmed. `part` says after how many tenths of the time that the last one took.
+/// Starts the child, kills it in the middle of the commit after some others, and returns what it
+/// had confirmed. `part` says after how many tenths of the time that the last one took.
 fn kill_writer(
     (kind, durability): (DatabaseKind, &str),
     folder: &Path,
     commits: usize,
     part: u32,
-) -> [u64; 2] {
+) -> u64 {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
         .args(["--exact", "writes_until_killed", "--ignored", "--nocapture"])
@@ -289,34 +259,23 @@ fn kill_writer(
         .stdout(Stdio::piped());
     let mut running = Running(command.spawn().unwrap());
     let lines = BufReader::new(running.0.stdout.take().unwrap()).lines();
-    let mut last = [0; 2];
-    // Notes a line, and tells whether it is about a commit of documents.
-    let mut note = |line: String| {
-        let (_, line) = line.rsplit_once("confirmed ")?;
-        let (kind, number) = line.split_once(' ')?;
-        let is_commit = kind == "commit";
-        last[usize::from(!is_commit)] = number.parse().ok()?;
-        Some(is_commit)
-    };
-    let mut lines = lines.map_while(Result::ok);
-    let mut commit = |name| {
-        let found = lines.by_ref().any(|line| note(line) == Some(true));
-        assert!(found, "no {name}");
-    };
+    let confirmed = lines.map_while(Result::ok).filter_map(|line| {
+        let (_, placed) = line.rsplit_once("confirmed ")?;
+        placed.parse::<u64>().ok()
+    });
+    let mut confirmed = confirmed;
     // The first line comes before the database is opened.
-    commit("start");
+    let mut last = confirmed.next().expect("a line");
     let mut took = OPENING;
     for _ in 0..commits {
         let begun = Instant::now();
-        commit("commit");
+        last = confirmed.next().expect("a commit");
         took = begun.elapsed();
     }
     std::thread::sleep(took * part / 10);
     running.0.kill().unwrap();
     // What it wrote before it died is still in the pipe.
-    for line in lines {
-        note(line);
-    }
+    last = confirmed.last().unwrap_or(last).max(last);
     let status = running.0.wait().unwrap();
     assert!(!status.success(), "the child ended by itself");
     last
@@ -331,12 +290,6 @@ fn kill_often(kind: DatabaseKind, durability: &str) {
         let part = round as u32 * 3 % 10;
         let confirmed = kill_writer((kind, durability), &folder, commits, part);
         let store = Store::open(kind, &folder);
-        let [confirmed, sorted] = confirmed;
-        let found = store.sorted();
-        assert!(
-            found >= sorted,
-            "{found} of {sorted} sorted commits in round {round}"
-        );
         let found = store.check(round + 1 == ROUNDS);
         assert!(
             found >= confirmed,

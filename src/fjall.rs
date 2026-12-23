@@ -20,7 +20,6 @@ use crate::changes::{KeyspaceId, Write, Writes};
 use crate::config::{
     AccessPattern, Compression, Durability, KeyspaceOptions, OpenOptions, Strengths,
 };
-use crate::database::Shared;
 use crate::engine::{Engine, KeyBounds, Reader, Table};
 use crate::error::{Error, ErrorKind, Result};
 #[cfg(test)]
@@ -60,9 +59,6 @@ const COMMIT_BYTES: u64 = PINNED_BYTES / 64;
 /// Bytes of the rows written last that are found without a search. They get a quarter of what the
 /// caller allows if that is more.
 const WRITTEN_BYTES: u64 = 64 << 20;
-/// Sorted rows of one keyspace that get tables of their own. Fewer cost less in a batch, since
-/// each table has to be synced.
-const SORTED_ROWS: usize = 20_000;
 /// Pause between two looks at a running flush.
 const FLUSH_POLL: Duration = Duration::from_millis(10);
 
@@ -360,56 +356,6 @@ impl Engine for Fjall {
 
     fn transaction(&self) -> Result<Self::Transaction> {
         Buffered::begin(self, || self.snapshot())
-    }
-
-    /// Writes the rows into tables of their own while other commits go on. Those tables are synced,
-    /// so everything before them has to be as well when they become visible.
-    fn commit_sorted(
-        &self,
-        mut writes: Writes<FjallTable>,
-        durability: Durability,
-        owner: &Shared,
-    ) -> Result<()> {
-        let [table] = &writes.tables[..] else {
-            return Batch::commit_writes(self, writes, durability, owner);
-        };
-        if writes.rows.len() < SORTED_ROWS {
-            return Batch::commit_writes(self, writes, durability, owner);
-        }
-        let table = table.clone();
-        owner.note_refusal(self.make_room(std::slice::from_ref(&table)))?;
-        if table
-            .rows
-            .with(|rows| Ok(!rows.tree.active_memtable().is_empty()))?
-        {
-            // Fjall would do it while all others wait.
-            table.flush()?;
-        }
-        table.rows.with(|rows| {
-            let written = |error| named_error(error).unapplied();
-            let mut sorted = rows.start_ingestion().map_err(written)?;
-            for Write { key, value, .. } in &writes.rows {
-                match value {
-                    Some(value) => sorted.write(key.clone(), value.clone()),
-                    None => sorted.write_tombstone(key.clone()),
-                }
-                .map_err(written)?;
-            }
-            let _lead = self.0.log.lead();
-            let sequence = owner.apply_commits(Durability::SyncAll, || {
-                self.persist(Durability::SyncAll)?;
-                self.change(|_| {
-                    sorted.finish().map_err(named_error)?;
-                    if self.0.transactions {
-                        let hashes = writes.rows.iter().map(|row| row.hash);
-                        hashes.for_each(|hash| self.0.written.forget(hash));
-                    }
-                    Ok(self.visible())
-                })
-            })?;
-            self.0.log.note(sequence, std::slice::from_mut(&mut writes));
-            Ok(())
-        })
     }
 
     fn sync(&self, durability: Durability) -> Result<()> {

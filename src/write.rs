@@ -245,7 +245,7 @@ impl WriteTransaction {
 impl_readable!(WriteTransaction, AnyTransaction);
 
 #[inline]
-pub(crate) fn check_row(key: &ByteView, value: Option<&ByteView>) -> Result<()> {
+fn check_row(key: &ByteView, value: Option<&ByteView>) -> Result<()> {
     if !(1..=KEY_BYTES).contains(&key.len()) {
         let message = format!("a key has 1 to {KEY_BYTES} bytes");
         return Err(Error::new(ErrorKind::Invalid, message));

@@ -67,8 +67,6 @@ The words below bind every adapter. A caller may rely on them and on nothing els
 - Commits have one order. Each visible commit raises `sequence` by at least one. Upkeep may raise it too, so only an
   unchanged number says something: nothing was committed. After a reopen it is not below the number of any commit whose
   rows are still there.
-- `Keyspace::commit_sorted` writes many rows of one keyspace, which come in the order of their keys, as one commit. It
-  takes its place, conflicts and survives like any other, and it may be more durable than asked for.
 - `clear` removes every row of a keyspace at once and takes its place in the order of commits with `Buffer`. Snapshots
   and transactions opened before keep the rows. No transaction conflicts with it. A power loss before the next sync may
   leave a part of the rows, so clear only what can be built again.
@@ -216,7 +214,7 @@ The adapter for Fjall also keeps the rows that were written last where a read fi
 or a quarter of `cache_bytes` if that is more. Each row that is written costs a little for it. A database that was
 opened with `transactions(false)` does without.
 
-Three uses decide more than any option:
+Two uses decide more than any option:
 
 - Many keys are cheapest in one `get_many`, which reads them from one state with one turn on a connection.
 - A queue whose front is removed again and again should not be read from its beginning where `deletes_in_place` is false.
@@ -224,9 +222,6 @@ Three uses decide more than any option:
   the last removed key passes none. If a queue cannot do that, it should have a keyspace of its own, which `compact`
   frees in some 10 milliseconds. SQLite passes only the rows that were removed by the last commits, and when a scan passes
   more than a thousand of them, they leave sooner.
-- 20,000 rows or more of one keyspace, such as those of an index, belong into `commit_sorted`. Fjall writes them into tables
-  of their own while other commits go on, and those then wait for a sync of these tables instead of for every row. For
-  fewer rows, and in SQLite, it is the same as a batch with sorted rows, which is the cheapest way there.
 
 # Tools
 

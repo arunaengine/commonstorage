@@ -88,14 +88,6 @@ impl WrittenRows {
         }
     }
 
-    /// Forgets the row whose key has this hash, since another version was written elsewhere.
-    pub(crate) fn forget(&self, hash: u64) {
-        let rows = self.part(hash).write();
-        let mut rows = rows.unwrap_or_else(PoisonError::into_inner);
-        rows.new.remove(&hash);
-        rows.old.remove(&hash);
-    }
-
     pub(crate) fn clear(&self) {
         for Part(rows) in &self.parts {
             *rows.write().unwrap_or_else(PoisonError::into_inner) = Generations::default();
