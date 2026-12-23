@@ -344,3 +344,168 @@ fn touches<'a>(count: usize, key: impl Fn(usize) -> &'a [u8], bounds: KeyBounds<
             Bound::Unbounded => true,
         }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::ops::Bound;
+
+    use byteview::ByteView;
+
+    use super::{Changes, KeyspaceId, Write, Writes, WrittenKeys, key_hash};
+    use crate::KeyspaceOptions;
+    use crate::engine::{Engine, Table};
+    use crate::memory::{Memory, MemoryTable};
+
+    fn tables() -> [MemoryTable; 3] {
+        let memory = Memory::default();
+        ["a", "b", "c"].map(|name| {
+            let table = memory.open_keyspace(name, &KeyspaceOptions::default());
+            table.unwrap()
+        })
+    }
+
+    /// Keys that share a start, end early, end with zeros or come again.
+    fn key(number: u64) -> Vec<u8> {
+        let mixed = number.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+        let starts: [&[u8]; 4] = [b"", b"group one", b"group two", b"group\0"];
+        let start = starts[mixed as usize % 4];
+        let end = (mixed / 4 % 97).to_be_bytes();
+        let ends = [&end[..], &end[6..], &end[..5], b"\0\0\0\0\0\0\0\0\0"];
+        [start, b"key", ends[mixed as usize / 400 % 4]].concat()
+    }
+
+    fn filled(tables: &[MemoryTable; 3], rows: u64) -> Writes<MemoryTable> {
+        let mut writes = Writes::new();
+        for number in 0..rows {
+            let value = (number % 5 > 0).then(|| number.to_be_bytes().into());
+            let table = &tables[number as usize * 7 / 5 % 3];
+            writes.push(table, key(number).into(), value);
+        }
+        writes
+    }
+
+    /// Rows come in the order of their keys, and of several writes to one the last is left.
+    #[test]
+    fn sorts_like_map() {
+        let tables = tables();
+        for count in [0, 1, 2, 30, 3_000] {
+            let mut writes = filled(&tables, count);
+            let mut expected = BTreeMap::new();
+            for row in &writes.rows {
+                expected.insert((row.table, row.key.clone()), row.value.clone());
+            }
+            writes.sort();
+            let rows =
+                (writes.rows.iter()).map(|row| ((row.table, row.key.clone()), row.value.clone()));
+            assert!(rows.eq(expected.clone()), "{count} rows");
+            let size = |((_, key), value): (&(usize, ByteView), &Option<ByteView>)| {
+                key.len() + value.as_ref().map_or(0, |value| value.len())
+            };
+            assert_eq!(writes.bytes, expected.iter().map(size).sum::<usize>());
+        }
+    }
+
+    /// Both ways to look for a written range agree with a look at every row.
+    #[test]
+    fn touches_like_scan() {
+        let tables = tables();
+        let mut writes = filled(&tables, 60);
+        writes.sort();
+        let rows: Vec<(KeyspaceId, ByteView)> = (writes.rows.iter())
+            .map(|row| (writes.tables[row.table].id(), row.key.clone()))
+            .collect();
+        let bound = |number: u64, kind: u64| match kind % 3 {
+            0 => Bound::Included(key(number)),
+            1 => Bound::Excluded(key(number)),
+            _ => Bound::Unbounded,
+        };
+        let mut checks = Vec::new();
+        for number in 0..4_000 {
+            let bounds = (bound(number * 31, number), bound(number * 17, number / 3));
+            let id = tables[number as usize % 3].id();
+            let inside = |key: &[u8]| {
+                let after = match &bounds.0 {
+                    Bound::Included(start) => key >= &**start,
+                    Bound::Excluded(start) => key > &**start,
+                    Bound::Unbounded => true,
+                };
+                let before = match &bounds.1 {
+                    Bound::Included(end) => key <= &**end,
+                    Bound::Excluded(end) => key < &**end,
+                    Bound::Unbounded => true,
+                };
+                after && before
+            };
+            let expected = rows.iter().any(|(table, key)| *table == id && inside(key));
+            let borrowed = (
+                bounds.0.as_ref().map(|key| &**key),
+                bounds.1.as_ref().map(|key| &**key),
+            );
+            assert_eq!(writes.touches(id, borrowed), expected, "{bounds:?}");
+            checks.push((id, bounds, expected));
+        }
+        assert!(checks.iter().filter(|(_, _, found)| *found).count() > 500);
+        assert!(checks.iter().filter(|(_, _, found)| !*found).count() > 500);
+        let keys = WrittenKeys::new(writes);
+        for (id, bounds, expected) in checks {
+            let borrowed = (
+                bounds.0.as_ref().map(|key| &**key),
+                bounds.1.as_ref().map(|key| &**key),
+            );
+            assert_eq!(keys.touches(id, borrowed), expected, "{bounds:?}");
+        }
+        assert!(!keys.touches(u64::MAX, (Bound::Unbounded, Bound::Unbounded)));
+    }
+
+    /// Two keys with one hash stay apart, and each is still written once.
+    #[test]
+    fn hashes_may_clash() {
+        let [table, other, _] = tables();
+        let mut changes = Changes::new();
+        changes.put(&table, "first".into(), Some("1".into()));
+        let hash = key_hash(table.id(), b"second");
+        let clashing = Write {
+            table: 0,
+            key: "third".into(),
+            value: Some("3".into()),
+            hash,
+        };
+        changes.put_row(clashing);
+        assert_eq!(changes.find(&table, b"second"), None);
+        for value in ["old", "new"] {
+            changes.put(&table, "second".into(), Some(value.into()));
+        }
+        assert_eq!(changes.find(&table, b"second"), Some(&Some("new".into())));
+        assert_eq!(changes.find(&other, b"second"), None);
+        assert_eq!(changes.writes.rows.len(), 3);
+        assert_eq!(changes.writes.bytes, 5 + 1 + 5 + 1 + 6 + 3);
+        assert!(changes.may_hold(hash));
+    }
+
+    /// A range that was asked for keeps its rows, and the next one shows later writes too.
+    #[test]
+    fn ranges_follow_writes() {
+        let [table, other, _] = tables();
+        let all = (Bound::Unbounded, Bound::Unbounded);
+        let mut changes = Changes::new();
+        assert!(changes.range(table.id(), all).is_none());
+        changes.put(&table, "b".into(), Some("1".into()));
+        let first = changes.range(table.id(), all).unwrap();
+        let mut later = Changes::new();
+        later.put(&other, "z".into(), None);
+        later.put(&table, "b".into(), None);
+        later.put(&table, "a".into(), Some("2".into()));
+        changes.append(later);
+        assert_eq!(first.len(), 1);
+        let second = changes.range(table.id(), all).unwrap();
+        let rows: Vec<_> = second.iter().collect();
+        assert_eq!(
+            rows,
+            [(&"a".into(), &Some("2".into())), (&"b".into(), &None)]
+        );
+        assert!(changes.range(other.id(), all).is_some());
+        let behind = (Bound::Excluded(&b"b"[..]), Bound::Unbounded);
+        assert!(changes.range(table.id(), behind).is_none());
+    }
+}
