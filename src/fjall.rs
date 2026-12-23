@@ -370,8 +370,8 @@ impl Engine for Fjall {
         self.persist(Durability::Buffer)
     }
 
-    /// The tables go first, so that none of them asks the threads of Fjall for more work, and the
-    /// ranges last, since only a table gives a new one.
+    /// The tables go first, so that none of them asks the threads of Fjall for more work or gives
+    /// a new range, and the ranges before the folder is free.
     fn close(&self) -> Result<()> {
         let synced = self.persist(Durability::SyncAll);
         let mut tables = lock(&self.0.tables);
@@ -379,9 +379,11 @@ impl Engine for Fjall {
         let open = std::mem::take(&mut tables.open);
         drop(tables);
         open.values().for_each(|rows| rows.close());
+        self.0.ranges.close();
         // Its last handle waits for the threads of Fjall to end.
         self.0.database.close();
-        self.0.ranges.close();
+        #[cfg(test)]
+        pause("unlocked");
         self.0.written.clear();
         self.0.memtables.stop();
         synced
@@ -793,6 +795,8 @@ pub(crate) struct FjallRows {
 
 impl Drop for FjallRows {
     fn drop(&mut self) {
+        // A close has to find the range until its files are let go.
+        drop(lock(&self.rows).take());
         self.database.0.ranges.leave(self.part, &self.rows);
     }
 }
@@ -895,15 +899,15 @@ fn io_error(kind: std::io::ErrorKind, error: fjall::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
-    use std::sync::{Arc, mpsc};
+    use std::sync::{Arc, Weak, mpsc};
     use std::time::Duration;
 
     use crate::buffered::Applier;
     use crate::changes::{Write, key_hash};
     use crate::engine::{AnyKeyspace, Engine, Writer};
     use crate::fjall::{
-        CompressionPolicy, FLUSH_POLL, Fjall, FjallTable, KeyspaceCreateOptions, Leveled,
-        PINNED_BYTES,
+        CompressionPolicy, FLUSH_POLL, Fjall, FjallRows, FjallTable, KeyspaceCreateOptions,
+        Leveled, PINNED_BYTES, Part, lock,
     };
     use crate::gate::PAUSE;
     use crate::{
@@ -1085,6 +1089,65 @@ mod tests {
             Ok(())
         });
         checked.unwrap();
+    }
+
+    /// The files of a range are let go before another database can open the folder.
+    #[test]
+    fn close_ends_ranges() {
+        let folder = tempfile::tempdir().unwrap();
+        let (database, table) = open(folder.path());
+        table.insert("key", "row").unwrap();
+        let _range = table.iter();
+        let ranges = &adapter(&database, &table).database.0.ranges;
+        let find = |Part(open): &Part| lock(open).values().find_map(Weak::upgrade);
+        let range = ranges.0.iter().find_map(find).unwrap();
+        let (seen_tx, seen) = mpsc::channel();
+        let path = folder.path().to_owned();
+        let hook = move || {
+            drop(open(&path));
+            seen_tx.send(lock(&range).is_none()).unwrap();
+        };
+        PAUSE.set(Some(("unlocked", Box::new(hook))));
+        database.close().unwrap();
+        assert!(seen.try_recv().unwrap(), "the range was open");
+    }
+
+    /// A close finds a range until its files are let go.
+    #[test]
+    fn dropped_range_found() {
+        struct Watched(Fjall, mpsc::Sender<usize>);
+        impl Iterator for Watched {
+            type Item = lsm_tree::IterGuardImpl;
+            fn next(&mut self) -> Option<Self::Item> {
+                None
+            }
+        }
+        impl DoubleEndedIterator for Watched {
+            fn next_back(&mut self) -> Option<Self::Item> {
+                None
+            }
+        }
+        impl Drop for Watched {
+            fn drop(&mut self) {
+                let open = |Part(open): &Part| lock(open).len();
+                let open = self.0.0.ranges.0.iter().map(open).sum();
+                self.1.send(open).unwrap();
+            }
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let (database, table) = open(folder.path());
+        let fjall = adapter(&database, &table).database.clone();
+        let (seen_tx, seen) = mpsc::channel();
+        let watched = Watched(fjall.clone(), seen_tx);
+        let (part, rows) = fjall.0.ranges.enter(Box::new(watched));
+        drop(FjallRows {
+            rows,
+            part,
+            closed: false,
+            _pin: fjall.state().pin,
+            database: fjall.clone(),
+        });
+        assert_eq!(seen.try_recv().unwrap(), 1);
     }
 
     /// Everything that changes the database or syncs its log waits for a commit that runs.
