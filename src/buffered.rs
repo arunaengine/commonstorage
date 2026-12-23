@@ -2,6 +2,7 @@
 //! Batches and transactions that wait in memory, and the log that orders their commits and finds
 //! the reads that a later commit has changed.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -100,7 +101,11 @@ impl<T: Table> Writes<T> {
             keys[row.table].push((row.key.clone(), ()));
         }
         for (table, keys) in self.tables.iter().zip(keys) {
-            written.entry(table.id()).or_default().extend(keys);
+            match written.entry(table.id()) {
+                // Those of a transaction are sorted, and a map of sorted keys is made at once.
+                Entry::Vacant(rows) => drop(rows.insert(keys.into_iter().collect())),
+                Entry::Occupied(mut rows) => rows.get_mut().extend(keys),
+            }
         }
     }
 }
