@@ -5,6 +5,7 @@
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
+use std::time::Duration;
 
 use rusqlite::config::DbConfig;
 use rusqlite::wal::CheckpointMode;
@@ -20,15 +21,24 @@ use crate::sqlite::writer::{WriteConnection, WriterTurn};
 /// Bytes of one page in the log with its header.
 const FRAME_BYTES: u64 = PAGE_BYTES as u64 + 24;
 const PAGE_BYTES: usize = 4096;
-const LOG_BYTES: u64 = 64 << 20;
+const LOG_BYTES: u64 = 256 << 20;
 const LEAST_BYTES: u64 = 1 << 20;
 /// Bytes of the last commits that gather in memory before their rows move to the tables, unless
-/// the log is small.
-const RECENT_BYTES: u64 = 16 << 20;
+/// the log is small. The more there are, the more of them share a page of their table.
+const RECENT_BYTES: u64 = 64 << 20;
 /// Tries to copy the log. The commit in the way of one needs some microseconds.
 const COPY_TRIES: usize = 1_000;
 /// Tries to copy the rest of a full log while no reader needs an older state.
 const MARK_TRIES: usize = 3;
+/// Copies of a full log one after another, each of what was written during the one before. Little
+/// is left then for the commit that starts it again.
+const PASSES: usize = 8;
+/// The part of a full log that may be left.
+const REST_PART: u32 = 16;
+/// How many times longer than a full one the log may be before commits slow down, and for how
+/// long they do for each time more, at most five times that.
+const LONG_LOG: u32 = 2;
+const SLOWED: Duration = Duration::from_millis(10);
 /// Free pages that one step gives back. It holds up commits for some 16 milliseconds.
 pub(crate) const VACUUM_PAGES: i64 = 1000;
 
@@ -38,6 +48,9 @@ pub(crate) struct Journal {
     file: RwLock<Option<File>>,
     /// The turn to sync that handle.
     syncing: Mutex<()>,
+    /// Another handle of the database file. To drop it would release the locks of SQLite, so it
+    /// goes after all connections.
+    rows: RwLock<Option<File>>,
     copier: Mutex<Connection>,
     writer: Mutex<WriteConnection>,
     /// Idle readers, which may be in an old state that needs the log.
@@ -73,7 +86,7 @@ struct Work {
 
 impl Journal {
     pub(crate) fn new(
-        file: File,
+        [file, rows]: [File; 2],
         copier: Connection,
         writer: WriteConnection,
         readers: Arc<Pool>,
@@ -89,9 +102,10 @@ impl Journal {
             ..Work::default()
         };
         Ok(Self {
-            recent: Recent::new(writer.sequence(), (bytes / 4).min(RECENT_BYTES) as usize),
+            recent: Recent::new(writer.sequence(), (bytes / 4).min(RECENT_BYTES) as usize)?,
             file: RwLock::new(Some(file)),
             syncing: Mutex::default(),
+            rows: RwLock::new(Some(rows)),
             copier: Mutex::new(copier),
             writer: Mutex::new(writer),
             readers,
@@ -179,8 +193,36 @@ impl Journal {
         self.readers.clear();
         self.readers.renew(self.recent.begun());
         drop(turn);
+        let (mut frames, mut copied) = self.copy_once()?;
+        let full = frames >= self.limit;
+        let is_short = |copied| {
+            let written = lock(&self.work).frames;
+            written.saturating_sub(copied) < self.limit / REST_PART
+        };
+        for _ in 1..PASSES {
+            if !full || copied < frames || is_short(copied) {
+                break;
+            }
+            (frames, copied) = self.copy_once()?;
+        }
+        // Without a snapshot in the way it has copied all frames that it has found.
+        let hindered = frames.saturating_sub(copied) > self.limit / 4;
+        let held = if full && hindered {
+            self.readers.oldest().unwrap_or(0)
+        } else {
+            0
+        };
+        self.held.store(held, Ordering::Release);
+        let ready = full && !hindered && is_short(copied);
+        self.ready.store(ready, Ordering::Release);
+        Ok(())
+    }
+
+    /// Copies the rows of the log once and syncs them. SQLite would do so only when nothing is left
+    /// to copy, and that is while a commit waits.
+    fn copy_once(&self) -> Result<(u32, u32)> {
         let mut tries = 1;
-        let (frames, copied) = loop {
+        let done = loop {
             let checkpoint = self.checkpoint(&lock(&self.copier));
             match checkpoint {
                 // It has met the head of the log while a commit was writing it.
@@ -191,17 +233,20 @@ impl Journal {
                 result => break result?,
             }
         };
-        let full = frames >= self.limit;
-        // Without a snapshot in the way it has copied all frames that it has found.
-        let hindered = frames.saturating_sub(copied) > self.limit / 4;
-        let held = if full && hindered {
-            self.readers.oldest().unwrap_or(0)
-        } else {
-            0
-        };
-        self.held.store(held, Ordering::Release);
-        self.ready.store(full && !hindered, Ordering::Release);
-        Ok(())
+        let rows = self.rows.read().unwrap_or_else(PoisonError::into_inner);
+        if let Some(rows) = &*rows {
+            rows.sync_data().map_err(|error| self.fail(error.into()))?;
+        }
+        Ok(done)
+    }
+
+    /// Slows down the commit that has the turn if the log grows faster than it can be copied. A
+    /// snapshot that holds it costs space and no time.
+    pub(crate) fn slow_down(&self) {
+        let times = lock(&self.work).frames / self.limit;
+        if times > LONG_LOG && self.held.load(Ordering::Acquire) == 0 {
+            std::thread::sleep(SLOWED * (times - LONG_LOG).min(5));
+        }
     }
 
     /// Lets the commit that has the turn start a full log from its beginning. That takes the
@@ -381,6 +426,8 @@ impl Journal {
             let empty = Connection::open_in_memory().map_err(named_error)?;
             drop(std::mem::replace(connection, empty));
         }
+        drop((self.rows.write().unwrap_or_else(PoisonError::into_inner)).take());
+        self.recent.close();
         Ok(())
     }
 }

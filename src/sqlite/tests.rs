@@ -601,8 +601,8 @@ fn late_connection_fits() {
     assert_eq!(snapshot.sequence(), adapter.sequence().unwrap());
 }
 
-/// More threads than there are idle connections begin and end snapshots all the time, while the
-/// rows of older ones leave memory. Nobody waits for ever, and each shows all rows of its state.
+/// So many snapshots begin and end that they share connections, while the rows of older ones leave
+/// memory. Nobody waits for ever, and each shows all rows of its state.
 #[test]
 fn snapshots_come_go() {
     let place = Place::new();
@@ -612,12 +612,14 @@ fn snapshots_come_go() {
     let done = Arc::new(AtomicBool::new(false));
     let (ended_tx, ended) = mpsc::channel();
     // Threads that hang must fail the test and not hold it, so they are not joined.
+    const READERS: usize = 6;
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
-    let readers = cores.clamp(4, 16) * 8;
-    for _ in 0..readers {
+    let most = cores.max(4) * 3 / READERS + 4;
+    for _ in 0..READERS {
         let (adapter, table) = (adapter.clone(), table.clone());
         let (done, ended_tx) = (Arc::clone(&done), ended_tx.clone());
         std::thread::spawn(move || {
+            let mut open = VecDeque::new();
             while !done.load(Ordering::Acquire) {
                 let snapshot = adapter.snapshot().unwrap();
                 let count = (snapshot.sequence() - empty) as u32;
@@ -627,6 +629,8 @@ fn snapshots_come_go() {
                     assert!(last(key).unwrap().is_some());
                     assert!(last(key / 2).unwrap().is_some());
                 }
+                open.push_back(snapshot);
+                open.drain(..open.len().saturating_sub(most));
             }
             ended_tx.send(()).unwrap();
         });
@@ -639,7 +643,7 @@ fn snapshots_come_go() {
         done.store(true, Ordering::Release);
         ended_tx.send(()).unwrap();
     });
-    for _ in 0..=readers {
+    for _ in 0..=READERS {
         let ended = ended.recv_timeout(std::time::Duration::from_secs(60));
         ended.expect("a thread waits for ever or has failed");
     }

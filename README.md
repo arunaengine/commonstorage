@@ -172,17 +172,18 @@ alive. They do no harm to the new database.
 - A commit writes its rows as one block, whichever keyspaces they belong to, and keeps them in memory. Later commits move
   them into their tables, many at once in the order of their keys. An open file therefore holds the last rows twice for a
   while, and the first layout of the file, which had no blocks, is brought to the present one when it is opened.
-- Rows gather in layers of 16 MiB, or of a quarter of `journal_bytes` if that is less. Two layers are usual and four are
+- Rows gather in layers of 64 MiB, or of a quarter of `journal_bytes` if that is less. Two layers are usual and four are
   the most, apart from what comes in while the first one is moved. `buffer_bytes` tells what they take.
-- A closed file has all rows in their tables. After a crash the next open moves the rest, which takes some 100 milliseconds.
-  So does a `clear`, a `compact` and a close, and commits wait meanwhile.
+- A closed file has all rows in their tables. After a crash the next open moves the rest, which can take a second or two.
+  A `clear`, a `compact` and a close do the same, and commits wait meanwhile.
 - A snapshot or transaction reads through a connection of its own, which stays in its state and keeps its cache as long as the
   rows in memory complete it. If many are open, a further one shares the connection of another, and their reads take turns.
   So hundreds of open transactions need few connections.
 - Rows are moved once no open snapshot is older than they are, or when memory is full. Until then every reader can go on to a
-  later state of the file, and a log that has reached `journal_bytes`, or 64 MiB, starts again from its beginning.
+  later state of the file, and a log that has reached `journal_bytes`, or 256 MiB, starts again from its beginning.
 - Commits do not wait for snapshots. One that stays open while four layers fill up costs disk space and not time. The log
-  grows until it ends.
+  grows until it ends. If the disk is too slow for all that is written, a log of three times its limit slows down commits
+  by 10 to 50 milliseconds each.
 
 ## Known faults of Fjall 3.1.13
 

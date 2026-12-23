@@ -318,6 +318,7 @@ impl<'a> WriterTurn<'a> {
         work: impl FnOnce(&WriteConnection) -> Result<T>,
     ) -> Result<T> {
         self.journal.start_again();
+        self.journal.slow_down();
         let ready = (self.set_durable(durability > Durability::Buffer))
             .and_then(|()| run(&self.writer.connection, "BEGIN IMMEDIATE"))
             .and_then(|()| work(&self.writer))

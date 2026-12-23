@@ -195,6 +195,13 @@ impl Files {
         Ok(connection)
     }
 
+    /// Opens the database file beside SQLite, before any connection. This process loses the locks
+    /// that SQLite holds when it is closed, so it has to outlive all connections.
+    pub(crate) fn open_rows(&self) -> Result<File> {
+        let file = File::options().read(true).write(true).open(&self.database);
+        Ok(file?)
+    }
+
     /// Opens the log beside SQLite, which holds no lock on it. The log exists once the writer
     /// has read something, and it stays the same file until the writer closes.
     pub(crate) fn open_log(&self) -> Result<File> {
