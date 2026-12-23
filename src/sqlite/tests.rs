@@ -1063,6 +1063,9 @@ fn wrong_files_refused() {
     assert_eq!(failure(&header(19, 3)), ErrorKind::Unsupported);
     // A newer format that this version could read but not write.
     assert_eq!(failure(&header(18, 3)), ErrorKind::Unsupported);
+    // The log is cut at whole pages, so all of them need the size that is written here.
+    let resized = "PRAGMA journal_mode=DELETE; PRAGMA page_size=8192; VACUUM";
+    assert_eq!(failure(&set(resized)), ErrorKind::Unsupported);
     let negative = failure(&set("UPDATE database SET sequence=-1"));
     assert_eq!(negative, ErrorKind::Damaged);
     let negative = failure(&set("INSERT INTO keyspaces VALUES(-1, 'rows', 'rows', 0)"));

@@ -20,7 +20,7 @@ use crate::sqlite::writer::{WriteConnection, WriterTurn};
 
 /// Bytes of one page in the log with its header.
 const FRAME_BYTES: u64 = PAGE_BYTES as u64 + 24;
-const PAGE_BYTES: usize = 4096;
+pub(crate) const PAGE_BYTES: usize = 4096;
 const LOG_BYTES: u64 = 256 << 20;
 const LEAST_BYTES: u64 = 1 << 20;
 /// The part of the log that the last commits may take in memory before their rows move to the

@@ -13,6 +13,7 @@ use rusqlite::{Connection, OpenFlags};
 use crate::config::SQLITE_FILE;
 use crate::error::{Error, ErrorKind, Result};
 use crate::sqlite::errors::named_error;
+use crate::sqlite::journal::PAGE_BYTES;
 
 const LOG_FILE: &str = "database.sqlite-wal";
 const JOURNAL_FILE: &str = "database.sqlite-journal";
@@ -242,6 +243,11 @@ fn check_identity(connection: &Connection) -> Result<()> {
         };
         let message = format!("the file has the layout {layout}, not {LAYOUT}");
         return Err(Error::new(kind, message));
+    }
+    let page = number("page_size")?;
+    if page != PAGE_BYTES as i32 {
+        let message = format!("the file has pages of {page} bytes, not {PAGE_BYTES}");
+        return Err(Error::new(ErrorKind::Unsupported, message));
     }
     if connection.is_readonly("main").map_err(named_error)? {
         let message = "a newer SQLite wrote the file, and this one can only read it";
