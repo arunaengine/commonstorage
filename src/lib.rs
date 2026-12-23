@@ -19,10 +19,10 @@ mod gate;
 mod group;
 #[cfg(feature = "tools")]
 mod hash;
+#[cfg(any(feature = "fjall", feature = "sqlite"))]
+mod holder;
 mod keyspace;
 mod memory;
-#[cfg(feature = "fjall")]
-mod memtables;
 #[cfg(feature = "tools")]
 pub mod migrate;
 mod overlay;

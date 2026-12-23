@@ -15,6 +15,7 @@ use rusqlite::Connection;
 use crate::changes::{KeyspaceId, Writes, key_hash};
 use crate::engine::KeyBounds;
 use crate::error::Result;
+use crate::holder::LastHolder;
 use crate::paged::{Page, PagedValue};
 use crate::sqlite::table::{SqliteTable, TableInfo};
 
@@ -44,6 +45,8 @@ pub(crate) struct Recent {
     /// Bytes at which a layer ends.
     limit: usize,
     tables: RwLock<()>,
+    /// Frees the layers, so that no commit or reader has to.
+    dropped: LastHolder<Layer>,
 }
 
 /// The rows of successive commits.
@@ -96,15 +99,16 @@ pub(crate) struct Base {
 }
 
 impl Recent {
-    pub(crate) fn new(last: u64, limit: usize) -> Self {
-        Self {
+    pub(crate) fn new(last: u64, limit: usize) -> Result<Self> {
+        Ok(Self {
             layers: RwLock::new(Arc::new([Arc::new(Layer::new(last))])),
             last: AtomicU64::new(last),
             moved: AtomicU64::new(last),
             begun: AtomicU64::new(last),
             limit,
             tables: RwLock::default(),
-        }
+            dropped: LastHolder::new()?,
+        })
     }
 
     /// The number of the last visible commit.
@@ -214,9 +218,10 @@ impl Recent {
     /// Drops the first layer, whose rows are all in the tables now.
     pub(crate) fn drop_moved(&self) {
         let mut layers = self.change();
-        if let [_, rest @ ..] = &**layers
+        if let [first, rest @ ..] = &**layers
             && let [next, ..] = rest
         {
+            self.dropped.keep(Arc::clone(first));
             // A reader that finds the layers without it has to begin its state after this.
             self.moved.store(next.start, Ordering::Release);
             *layers = rest.into();
@@ -228,9 +233,18 @@ impl Recent {
         let mut layers = self.change();
         self.begun.store(sequence, Ordering::Release);
         self.moved.store(sequence, Ordering::Release);
+        layers
+            .iter()
+            .cloned()
+            .for_each(|layer| self.dropped.keep(layer));
         *layers = Arc::new([Arc::new(Layer::new(sequence))]);
         drop(layers);
         self.advance(sequence);
+    }
+
+    /// Frees all layers that nobody reads, and those that are read when that ends.
+    pub(crate) fn close(&self) {
+        self.dropped.stop();
     }
 
     fn change(&self) -> RwLockWriteGuard<'_, Arc<[Arc<Layer>]>> {
@@ -481,7 +495,7 @@ mod tests {
     /// by the layers that are seen after it, or the reader finds out.
     #[test]
     fn views_fit_layers() {
-        let recent = Recent::new(1, 0);
+        let recent = Recent::new(1, 0).unwrap();
         let done = AtomicBool::new(false);
         std::thread::scope(|scope| {
             for _ in 0..3 {
