@@ -5,7 +5,8 @@
 //! `SECONDS` is how long each case runs, and `FILLERS` how many threads fill transactions.
 //! `RATE` sets documents per second instead of as many as possible, and then prints one line for
 //! every ten seconds. After `LIVE` documents the oldest are written anew, so that space settles.
-//! `CACHE` and `JOURNAL` set these limits in megabytes, and `SMALL_ROWS=1` gives that hint.
+//! `CACHE` and `JOURNAL` set these limits in megabytes, `WORKERS` the threads of Fjall, and
+//! `SMALL_ROWS=1` gives that hint. With `PLACE` a database stays there, and the next run goes on.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -69,6 +70,10 @@ fn main() {
                         _ => Durability::SyncData,
                     },
                 };
+                if let Some(place) = std::env::var_os("PLACE") {
+                    case.run(kind, Path::new(&place));
+                    continue;
+                }
                 let place = tempfile::tempdir_in(&folder).expect("a temporary folder");
                 case.run(kind, place.path());
             }
@@ -97,16 +102,23 @@ struct Store {
 
 impl Case {
     fn run(self, kind: DatabaseKind, folder: &Path) {
+        let opened = Instant::now();
         let store = Store::open(kind, folder, self.keyspaces);
-        let (next, done) = (AtomicU64::new(0), AtomicBool::new(false));
+        let first = store.count(&store.database.snapshot());
+        if first > 0 {
+            println!("{first} documents, opened in {:.1?}", opened.elapsed());
+        }
+        let (next, done) = (AtomicU64::new(first), AtomicBool::new(false));
         std::thread::scope(|scope| {
             let (filled, waiting) = sync_channel(2 * self.members.max(64) as usize);
             for _ in 0..self.fillers {
                 let filled = filled.clone();
-                scope.spawn(|| self.fill(&store, &next, &done, filled));
+                scope.spawn(|| self.fill(&store, first, &next, &done, filled));
             }
             drop(filled);
-            self.write(kind, &store, &waiting);
+            let written = self.write(kind, &store, &waiting);
+            let stored = store.count(&store.database.snapshot());
+            assert_eq!(stored, first + written);
             done.store(true, Ordering::Relaxed);
             while waiting.recv().is_ok() {}
         });
@@ -115,6 +127,7 @@ impl Case {
     fn fill(
         &self,
         store: &Store,
+        first: u64,
         next: &AtomicU64,
         done: &AtomicBool,
         filled: SyncSender<(WriteTransaction, Instant)>,
@@ -123,7 +136,7 @@ impl Case {
         while !done.load(Ordering::Relaxed) {
             let number = next.fetch_add(1, Ordering::Relaxed);
             if self.rate > 0 {
-                let due = Duration::from_secs_f64(number as f64 / self.rate as f64);
+                let due = Duration::from_secs_f64((number - first) as f64 / self.rate as f64);
                 std::thread::sleep(due.saturating_sub(started.elapsed()));
             }
             let document = store.document(number, self);
@@ -133,13 +146,14 @@ impl Case {
         }
     }
 
-    /// Joins what waits until the time is over, at most `members` at once.
+    /// Joins what waits until the time is over, at most `members` at once, and returns how many
+    /// documents it has written.
     fn write(
         &self,
         kind: DatabaseKind,
         store: &Store,
         waiting: &Receiver<(WriteTransaction, Instant)>,
-    ) {
+    ) -> u64 {
         let (started, busy) = (Instant::now(), busy_time());
         let mut total = Totals::default();
         let mut part = Totals::default();
@@ -174,8 +188,7 @@ impl Case {
         }
         let busy = busy_time() - busy;
         total.show(kind, self, started.elapsed(), busy);
-        let stored = store.count(&store.database.snapshot());
-        assert_eq!(stored, total.documents);
+        total.documents
     }
 }
 
@@ -250,9 +263,10 @@ fn marks(times: &[Duration]) -> [f64; 3] {
 impl Store {
     fn open(kind: DatabaseKind, folder: &Path, keyspaces: u64) -> Self {
         let mut options = OpenOptions::new();
-        let megabytes = |name: &str| std::env::var(name).ok()?.parse::<u64>().ok();
-        options.cache_bytes = megabytes("CACHE").map(|size| size << 20);
-        options.journal_bytes = megabytes("JOURNAL").map(|size| size << 20);
+        let number = |name: &str| std::env::var(name).ok()?.parse::<u64>().ok();
+        options.cache_bytes = number("CACHE").map(|size| size << 20);
+        options.journal_bytes = number("JOURNAL").map(|size| size << 20);
+        options.worker_threads = number("WORKERS").map(|threads| threads as usize);
         let database = Database::open(kind, folder, options).unwrap();
         let open = |name: String, small| {
             let options = KeyspaceOptions::default().small_rows(small);
