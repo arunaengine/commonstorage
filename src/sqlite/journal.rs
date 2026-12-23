@@ -5,6 +5,7 @@
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use rusqlite::config::DbConfig;
 use rusqlite::wal::CheckpointMode;
@@ -23,6 +24,8 @@ const LOG_BYTES: u64 = 64 << 20;
 const LEAST_BYTES: u64 = 1 << 20;
 /// Tries to copy the log. The commit in the way of one needs some microseconds.
 const COPY_TRIES: usize = 1_000;
+/// How long a commit waits for older snapshots at most, and only for a log of twice its limit.
+const PATIENCE: Duration = Duration::from_millis(100);
 /// Free pages that one step gives back. It holds up commits for some 16 milliseconds.
 pub(crate) const VACUUM_PAGES: i64 = 1000;
 
@@ -41,8 +44,13 @@ pub(crate) struct Journal {
     broken: AtomicBool,
     /// Frames at which the log is to start again from its beginning.
     limit: u32,
-    /// The last commit when a snapshot kept the log from starting again, or zero.
+    /// Whether a full log is copied but for a little, so that a commit may start it again.
+    ready: AtomicBool,
+    /// The oldest snapshot when one kept a full log from being copied, or zero.
     held: AtomicU64,
+    /// Commits that have waited for snapshots.
+    #[cfg(test)]
+    pub(crate) waits: AtomicU64,
     work: Mutex<Work>,
     wake: Condvar,
 }
@@ -54,6 +62,8 @@ struct Work {
     frames: u32,
     /// Frames at which the log is copied next.
     due: u32,
+    /// Frames from which a commit waits for older snapshots.
+    patient: u32,
     grown: bool,
     asked: bool,
     stopped: bool,
@@ -76,6 +86,7 @@ impl Journal {
             .map_err(named_error)?;
         let work = Work {
             due: limit / 2,
+            patient: limit.saturating_mul(2),
             ..Work::default()
         };
         let writer = WriteConnection::new(writer)?;
@@ -88,7 +99,10 @@ impl Journal {
             readers,
             broken: AtomicBool::new(false),
             limit,
+            ready: AtomicBool::new(false),
             held: AtomicU64::new(0),
+            #[cfg(test)]
+            waits: AtomicU64::new(0),
             work: Mutex::new(work),
             wake: Condvar::new(),
         })
@@ -150,12 +164,13 @@ impl Journal {
     }
 
     /// Copies rows from the log into the database file as far as no snapshot needs the old
-    /// ones, and returns the frames of the log. Commits and reads go on meanwhile.
-    pub(crate) fn copy(&self) -> Result<u32> {
+    /// ones. Commits and reads go on meanwhile.
+    pub(crate) fn copy(&self) -> Result<()> {
         self.readers.clear();
         let mut tries = 1;
         let (frames, copied) = loop {
-            match self.checkpoint(CheckpointMode::PASSIVE) {
+            let checkpoint = self.checkpoint(&lock(&self.copier));
+            match checkpoint {
                 // It has met the head of the log while a commit was writing it.
                 Err(error) if error.kind() == ErrorKind::Locked && tries < COPY_TRIES => {
                     tries += 1;
@@ -164,35 +179,66 @@ impl Journal {
                 result => break result?,
             }
         };
-        if copied == frames {
-            self.held.store(0, Ordering::Release);
-        }
-        Ok(frames)
+        let full = frames >= self.limit;
+        // Without a snapshot in the way it has copied all frames that it has found.
+        let hindered = frames.saturating_sub(copied) > self.limit / 4;
+        let held = if full && hindered {
+            self.readers.oldest()
+        } else {
+            0
+        };
+        self.held.store(held, Ordering::Release);
+        self.ready.store(full && !hindered, Ordering::Release);
+        Ok(())
     }
 
-    /// Lets the next commit start the log from its beginning. Commits wait meanwhile for the
-    /// rest of the copy and a moment for snapshots that still read the log.
-    fn restart(&self) -> Result<()> {
-        let turn = self.writer()?;
+    /// Lets the commit that has the turn start a full log from its beginning. That takes the
+    /// rest of the copy, and no open snapshot from before the commit `last`, which is the last.
+    pub(crate) fn start_again(&self, last: u64) {
+        if !self.ready.load(Ordering::Acquire) || !self.outlasts(last) {
+            return;
+        }
+        // While the thread copies the log, a later commit has less to do.
+        let Ok(copier) = self.copier.try_lock() else {
+            return;
+        };
+        // A try syncs files, so there is one after each copy at most.
+        self.ready.store(false, Ordering::Release);
         self.readers.keep_clear(true);
         self.readers.clear();
-        let restarted = self.checkpoint(CheckpointMode::RESTART);
-        self.readers.keep_clear(false);
-        match restarted {
-            Err(error) if error.kind() == ErrorKind::Locked => {
-                self.held.store(turn.sequence(), Ordering::Release);
-                Ok(())
-            }
-            restarted => restarted.map(drop),
+        // An error that endangers the commit has stopped all writes.
+        if let Ok((frames, copied)) = self.checkpoint(&copier)
+            && copied == frames
+        {
+            self.readers.renew(last);
         }
+        self.readers.keep_clear(false);
     }
 
-    fn checkpoint(&self, mode: CheckpointMode) -> Result<(u32, u32)> {
-        let copier = lock(&self.copier);
+    /// Whether no snapshot is older than the last commit. Waiting for one may be in vain, so the
+    /// log has to double before the next commit does so.
+    fn outlasts(&self, last: u64) -> bool {
+        if self.readers.outlast(last, Duration::ZERO) {
+            return true;
+        }
+        let mut work = lock(&self.work);
+        if work.frames < work.patient {
+            return false;
+        }
+        work.patient = work.frames.saturating_mul(2);
+        drop(work);
+        #[cfg(test)]
+        self.waits.fetch_add(1, Ordering::SeqCst);
+        self.readers.outlast(last, PATIENCE)
+    }
+
+    /// Copies what it can without waiting for anyone, and returns the frames of the log and how
+    /// many of them are copied.
+    fn checkpoint(&self, copier: &Connection) -> Result<(u32, u32)> {
         self.check()?;
         let _copying = self.numbers.expect_sync();
         let count = |frames| u32::try_from(frames).unwrap_or(0);
-        match copier.wal_checkpoint_v2(DEFAULT_NAME, mode) {
+        match copier.wal_checkpoint_v2(DEFAULT_NAME, CheckpointMode::PASSIVE) {
             Ok((frames, copied)) => Ok((count(frames), count(copied))),
             // After a failed sync the next one may succeed although the log has a hole.
             Err(error) if error.sqlite_error_code() == Some(ErrorCode::SystemIoFailure) => {
@@ -218,17 +264,14 @@ impl Journal {
 
     /// Works until the database closes, on a thread of its own.
     pub(crate) fn run(&self) {
-        while let Some(grown) = self.next_work() {
+        while self.next_work() {
             // A failure loses no row, and one that endangers later commits has stopped them.
-            let _ = self.tend(grown);
+            let _ = self.tend();
         }
     }
 
-    fn tend(&self, grown: bool) -> Result<()> {
-        let frames = self.copy()?;
-        if grown && frames >= self.limit {
-            self.restart()?;
-        }
+    fn tend(&self) -> Result<()> {
+        self.copy()?;
         while self.wastes_space()? && !lock(&self.work).stopped {
             self.vacuum()?;
             self.copy()?;
@@ -236,8 +279,8 @@ impl Journal {
         Ok(())
     }
 
-    /// Waits for work and tells whether the log has grown, or `None` when the thread ends.
-    fn next_work(&self) -> Option<bool> {
+    /// Waits for work, or returns `false` when the thread ends.
+    fn next_work(&self) -> bool {
         let mut work = lock(&self.work);
         #[cfg(test)]
         {
@@ -246,18 +289,20 @@ impl Journal {
         }
         loop {
             if work.stopped {
-                return None;
+                return false;
             }
             let grown = std::mem::take(&mut work.grown);
             if grown {
-                work.due = work.frames.saturating_add(self.limit / 2);
+                // Little is left to copy for the commit that starts a full log again.
+                let parts = if work.frames < self.limit { 2 } else { 8 };
+                work.due = work.frames.saturating_add(self.limit / parts);
             }
             if std::mem::take(&mut work.asked) || grown {
                 #[cfg(test)]
                 {
                     work.running = true;
                 }
-                return Some(grown);
+                return true;
             }
             work = self.wake.wait(work).unwrap_or_else(PoisonError::into_inner);
         }
@@ -268,6 +313,7 @@ impl Journal {
         let mut work = lock(&self.work);
         if frames < work.frames {
             work.due = self.limit / 2;
+            work.patient = self.limit.saturating_mul(2);
         }
         work.frames = frames;
         if frames >= work.due {

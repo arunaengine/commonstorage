@@ -149,6 +149,15 @@ their order and answers each of them, as if each had committed alone after the a
   reopened. Reads go on. `Database::is_refused` tells it without a write. Upkeep that a
   caller asked for refuses nothing by itself when it fails.
 
+## Write log of SQLite
+
+- A log that has reached `journal_bytes`, or 64 MiB, starts again from its beginning with the next commit that finds no
+  snapshot from before the last commit. Snapshots that show the last commit do not matter.
+- Commits do not wait for snapshots, with one exception. If a log of twice its limit still finds older snapshots at every
+  commit, one commit waits for them, for 100 milliseconds at most. If that was in vain, the log has to double before
+  another commit waits.
+- A snapshot that stays open for long therefore costs disk space and not time. The log grows until it ends.
+
 ## Known faults of Fjall 3.1.13
 
 The adapter works around what it can. These cases remain:

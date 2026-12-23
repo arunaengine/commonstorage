@@ -350,7 +350,7 @@ impl Table for SqliteTable {
     }
 
     fn release_journal(&self) -> Result<()> {
-        self.state.journal.copy().map(drop)
+        self.state.journal.copy()
     }
 
     /// Unknown, since only reading all pages would tell it.

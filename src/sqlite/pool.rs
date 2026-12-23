@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Connections for reads. A snapshot keeps one for itself, every other read borrows one.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Duration;
 
 use rusqlite::Connection;
 
@@ -26,28 +28,20 @@ impl SqliteSnapshot {
     /// Pins the state of the last visible commit.
     pub(crate) fn begin(state: &Arc<State>, idle: IdleConnection) -> Result<Self> {
         let IdleConnection { connection, parked } = idle;
-        let fix = || {
-            if !connection.is_autocommit() {
-                run(&connection, "COMMIT")?;
-            }
-            run(&connection, "BEGIN")?;
-            // Only the first read fixes the state. This one loads no page of a table.
-            (connection.prepare_cached("SELECT 1 FROM database WHERE 0"))
-                .and_then(|mut statement| statement.exists([]))
-                .map(drop)
-                .map_err(named_error)
-        };
+        let fix = || fix_state(&connection);
         let stored = || read_sequence(&connection);
         let numbers = &state.journal.numbers;
         let sequence = match parked {
             Some(sequence) if numbers.is_last(sequence) => sequence,
             _ => numbers.of_state(fix, stored)?,
         };
-        Ok(Self(Arc::new(Pin {
+        let pin = Arc::new(Pin {
             state: Arc::clone(state),
             connection: Mutex::new(Some(connection)),
             sequence,
-        })))
+        });
+        state.pool.enter(&pin);
+        Ok(Self(pin))
     }
 
     pub(crate) fn sequence(&self) -> u64 {
@@ -76,6 +70,20 @@ impl SqliteSnapshot {
     }
 }
 
+impl Pin {
+    /// Begins its state again, which has to be the present one still. If the log is copied as a
+    /// whole by now, the state needs only the database file from then on.
+    fn renew(&self) {
+        let connection = self.connection.lock();
+        let mut connection = connection.unwrap_or_else(PoisonError::into_inner);
+        let failed = |open: &Connection| !open.is_autocommit() && fix_state(open).is_err();
+        if connection.as_ref().is_some_and(failed) {
+            // It could show a later state from now on, so its reads have to fail.
+            *connection = None;
+        }
+    }
+}
+
 impl Drop for Pin {
     fn drop(&mut self) {
         let connection = self.connection.get_mut();
@@ -87,6 +95,7 @@ impl Drop for Pin {
             let parked = parks.then_some(self.sequence);
             self.state.pool.give(IdleConnection { connection, parked });
         }
+        self.state.pool.leave(self);
         self.state.journal.note_end(self.sequence);
     }
 }
@@ -96,6 +105,27 @@ pub(crate) struct Pool {
     files: Arc<Files>,
     idle: Mutex<Idle>,
     kept: usize,
+    open: Mutex<Open>,
+    /// Told of the end of a snapshot while a commit waits for it.
+    ended: Condvar,
+}
+
+/// The open snapshots.
+#[derive(Default)]
+struct Open {
+    /// By the number of its state and by its place in memory, so the oldest comes first.
+    pins: BTreeMap<(u64, usize), Weak<Pin>>,
+    awaited: bool,
+}
+
+impl Open {
+    fn oldest(&self) -> Option<u64> {
+        self.pins.keys().next().map(|(sequence, _)| *sequence)
+    }
+
+    fn has_older(&self, last: u64) -> bool {
+        self.oldest().is_some_and(|oldest| oldest < last)
+    }
 }
 
 #[derive(Default)]
@@ -129,6 +159,8 @@ impl Pool {
             files,
             idle: Mutex::default(),
             kept: (cores * 2).max(8),
+            open: Mutex::default(),
+            ended: Condvar::new(),
         }
     }
 
@@ -177,6 +209,55 @@ impl Pool {
         self.lock().clears = clears;
     }
 
+    fn open(&self) -> MutexGuard<'_, Open> {
+        self.open.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn enter(&self, pin: &Arc<Pin>) {
+        let place = (pin.sequence, Arc::as_ptr(pin).addr());
+        self.open().pins.insert(place, Arc::downgrade(pin));
+    }
+
+    fn leave(&self, pin: &Pin) {
+        let mut open = self.open();
+        open.pins
+            .remove(&(pin.sequence, std::ptr::from_ref(pin).addr()));
+        if open.awaited {
+            self.ended.notify_all();
+        }
+    }
+
+    /// The number of the oldest open snapshot, or zero without one.
+    pub(crate) fn oldest(&self) -> u64 {
+        self.open().oldest().unwrap_or(0)
+    }
+
+    /// Whether every open snapshot shows the commit `last`. Waits up to `patience` for the end
+    /// of older ones.
+    pub(crate) fn outlast(&self, last: u64, patience: Duration) -> bool {
+        let mut open = self.open();
+        if patience > Duration::ZERO && open.has_older(last) {
+            open.awaited = true;
+            let older = |open: &mut Open| open.has_older(last);
+            let waited = self.ended.wait_timeout_while(open, patience, older);
+            open = waited.unwrap_or_else(PoisonError::into_inner).0;
+            open.awaited = false;
+        }
+        !open.has_older(last)
+    }
+
+    /// Lets the open snapshots of the last commit do without the log, which is copied. The
+    /// caller has the turn to write, so that they still show the same.
+    pub(crate) fn renew(&self, last: u64) {
+        let pins: Vec<_> = (self.open().pins.range((last, 0)..))
+            .filter_map(|(_, pin)| pin.upgrade())
+            .collect();
+        // One that ends meanwhile takes the lock again.
+        for pin in pins {
+            pin.renew();
+        }
+    }
+
     /// Closes all idle connections.
     pub(crate) fn close(&self) {
         self.lock().connections.clear();
@@ -199,6 +280,19 @@ impl Pool {
         self.give(idle);
         Ok(value)
     }
+}
+
+/// Ends the state that `connection` is in and fixes the present one.
+fn fix_state(connection: &Connection) -> Result<()> {
+    if !connection.is_autocommit() {
+        run(connection, "COMMIT")?;
+    }
+    run(connection, "BEGIN")?;
+    // Only the first read fixes the state. This one loads no page of a table.
+    (connection.prepare_cached("SELECT 1 FROM database WHERE 0"))
+        .and_then(|mut statement| statement.exists([]))
+        .map(drop)
+        .map_err(named_error)
 }
 
 /// The number that the file holds in the state that `connection` sees.

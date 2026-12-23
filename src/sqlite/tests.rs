@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! What the contract leaves open: the stored layout, the log, free space, damage and the lock.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::ops::Bound;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 
 use byteview::ByteView;
 use rusqlite::Connection;
@@ -19,6 +22,8 @@ use crate::{
 };
 
 const ALL: KeyBounds<'static> = (Bound::Unbounded, Bound::Unbounded);
+/// Bytes at which the log of [`Place::adapter`] starts again.
+const LIMIT: u64 = 1 << 20;
 
 /// A folder for one database, removed when the test ends.
 struct Place(tempfile::TempDir);
@@ -280,7 +285,6 @@ fn long_pages_continue() {
 
 #[test]
 fn log_shrinks_again() {
-    const LIMIT: u64 = 1 << 20;
     let place = Place::new();
     let adapter = place.adapter();
     let table = table(&adapter);
@@ -299,6 +303,190 @@ fn log_shrinks_again() {
     put(&adapter, &table, 0, vec![2]).unwrap();
     assert!(adapter.journal_bytes().unwrap() <= LIMIT);
     assert_eq!(table.range(ALL).count(), 200);
+}
+
+/// Writes a long row and lets the thread of the log finish what it has to do after it.
+fn put_long(adapter: &Sqlite, table: &SqliteTable, number: u32) {
+    put(adapter, table, 0, vec![number as u8; 8_000]).unwrap();
+    adapter.0.journal.wait_idle();
+}
+
+/// Checks that a snapshot still shows the row of [`put_long`] with this number.
+fn assert_shows(snapshot: &SqliteSnapshot, table: &SqliteTable, number: u32) {
+    let stored = Reader::get(snapshot, table, &0_u32.to_be_bytes()).unwrap();
+    assert!(stored.unwrap() == vec![number as u8; 8_000].into());
+}
+
+fn vain_waits(adapter: &Sqlite) -> u64 {
+    adapter.0.journal.waits.load(Ordering::SeqCst)
+}
+
+/// A snapshot is open whenever a commit begins, and yet the log starts again and no commit waits.
+/// The snapshots show their own state all the same.
+#[test]
+fn log_restarts_beside_snapshots() {
+    let place = Place::new();
+    let adapter = place.adapter();
+    let table = table(&adapter);
+    put_long(&adapter, &table, 0);
+    let mut open = adapter.snapshot().unwrap();
+    let mut lengths = Vec::new();
+    for number in 1..1_500 {
+        put_long(&adapter, &table, number);
+        assert_shows(&open, &table, number - 1);
+        open = adapter.snapshot().unwrap();
+        lengths.push(adapter.journal_bytes().unwrap());
+    }
+    assert_eq!(vain_waits(&adapter), 0);
+    let longest = lengths.iter().max().unwrap();
+    assert!(*longest < 2 * LIMIT, "{longest} bytes");
+    let restarts = lengths.windows(2).filter(|pair| pair[1] < pair[0]);
+    assert!(restarts.count() > 5);
+}
+
+/// A snapshot that stays open makes the log longer and holds up no commit.
+#[test]
+fn long_snapshot_waits_nothing() {
+    let place = Place::new();
+    let adapter = place.adapter();
+    let table = table(&adapter);
+    put_long(&adapter, &table, 7);
+    let old = adapter.snapshot().unwrap();
+    for number in 0..1_000 {
+        put_long(&adapter, &table, number);
+    }
+    assert_eq!(vain_waits(&adapter), 0);
+    assert!(adapter.journal_bytes().unwrap() > 8 * LIMIT);
+    assert_shows(&old, &table, 7);
+    drop(old);
+    adapter.0.journal.wait_idle();
+    let last = adapter.snapshot().unwrap();
+    put_long(&adapter, &table, 8);
+    assert!(adapter.journal_bytes().unwrap() <= LIMIT);
+    assert_shows(&last, &table, 999_u32);
+}
+
+/// If every commit finds a snapshot from before the last one, the log needs a wait to start
+/// again. It has to double after each wait in vain, so there are few of them.
+#[test]
+fn vain_waits_are_rare() {
+    let place = Place::new();
+    let adapter = place.adapter();
+    let table = table(&adapter);
+    put_long(&adapter, &table, 0);
+    // This thread commits, so nobody ends them meanwhile.
+    let mut open = VecDeque::from([(0, adapter.snapshot().unwrap())]);
+    for number in 1..1_500 {
+        put_long(&adapter, &table, number);
+        open.push_back((number, adapter.snapshot().unwrap()));
+        if open.len() > 2 {
+            let (number, snapshot) = open.pop_front().unwrap();
+            assert_shows(&snapshot, &table, number);
+        }
+    }
+    let grown = adapter.journal_bytes().unwrap() / LIMIT;
+    let waits = vain_waits(&adapter);
+    assert!(grown >= 8, "{grown} times the limit");
+    let most = u64::from(grown.ilog2()) + 1;
+    assert!((1..=most).contains(&waits), "{waits} waits");
+}
+
+/// A commit that waits goes on when the older snapshots have ended, and starts the log again.
+#[test]
+fn short_wait_restarts() {
+    let place = Place::new();
+    let adapter = place.adapter();
+    let table = table(&adapter);
+    let (open_tx, open) = mpsc::channel();
+    let waited = || vain_waits(&adapter);
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            // Keeps the last two snapshots, one of which is older than the last commit, until
+            // the next commit waits.
+            let (mut kept, mut seen) = (VecDeque::new(), 0);
+            loop {
+                match open.try_recv() {
+                    Ok(snapshot) => {
+                        kept.push_back(snapshot);
+                        kept.drain(..kept.len().saturating_sub(2));
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => return,
+                    Err(mpsc::TryRecvError::Empty) => std::thread::yield_now(),
+                }
+                let waits = waited();
+                if waits > seen {
+                    kept.extend(open.try_iter());
+                    kept.clear();
+                    seen = waits;
+                }
+            }
+        });
+        let mut longest = 0;
+        // Usually the first wait is enough, but the other thread may be late.
+        let restarted = (0..4_000).any(|number| {
+            put_long(&adapter, &table, number);
+            open_tx.send(adapter.snapshot().unwrap()).unwrap();
+            let length = adapter.journal_bytes().unwrap();
+            longest = longest.max(length);
+            length < longest
+        });
+        assert!(restarted, "{longest} bytes");
+        assert!(waited() > 0);
+        drop(open_tx);
+    });
+}
+
+/// Readers beside commits that start the log again and again see whole commits only, and the
+/// same ones as long as their snapshot is open.
+#[test]
+fn restarts_spare_readers() {
+    const ROWS: u32 = 40;
+    let place = Place::new();
+    let adapter = place.adapter();
+    let table = table(&adapter);
+    let commit = |number: u32| {
+        let mut batch = adapter.batch().unwrap();
+        for row in 0..ROWS {
+            let value = number.to_be_bytes().repeat(100);
+            batch.write(&table, row.to_be_bytes().into(), Some(value.into()));
+        }
+        let writes = &mut [batch.into_writes()];
+        adapter.apply(writes, Durability::Buffer).unwrap();
+    };
+    commit(0);
+    let done = AtomicBool::new(false);
+    let restarts = std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let shown = |snapshot: &SqliteSnapshot| {
+                    let rows = snapshot.range(&table, ALL);
+                    let rows: Vec<_> = rows.map(|row| row.value().unwrap()).collect();
+                    assert_eq!(rows.len(), ROWS as usize);
+                    assert!(rows.iter().all(|row| *row == rows[0]));
+                    rows[0].clone()
+                };
+                let mut last = ByteView::from(0_u32.to_be_bytes());
+                while !done.load(Ordering::Acquire) {
+                    let snapshot = adapter.snapshot().unwrap();
+                    let first = shown(&snapshot);
+                    assert!(first >= last, "a later snapshot shows less");
+                    std::thread::yield_now();
+                    assert!(shown(&snapshot) == first);
+                    last = first;
+                }
+            });
+        }
+        let mut length = 0;
+        let commits = (1..2_000).filter(|number| {
+            commit(*number);
+            let before = std::mem::replace(&mut length, adapter.journal_bytes().unwrap());
+            length < before
+        });
+        let restarts = commits.count();
+        done.store(true, Ordering::Release);
+        restarts
+    });
+    assert!(restarts > 0);
 }
 
 /// A reader stays in its state for the next one, which gets it only while it is the present

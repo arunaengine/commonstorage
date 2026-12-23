@@ -228,7 +228,7 @@ impl Engine for Sqlite {
     }
 
     fn trim_journal(&self) -> Result<()> {
-        self.0.journal.copy().map(drop)
+        self.0.journal.copy()
     }
 }
 

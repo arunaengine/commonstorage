@@ -97,6 +97,7 @@ impl<'a> WriterTurn<'a> {
         bytes: usize,
         work: impl FnOnce(&Connection) -> Result<()>,
     ) -> Result<()> {
+        self.journal.start_again(self.writer.sequence);
         // Readers wait for a commit without its number, so it must be a short one.
         let quick = durability == Durability::Buffer && bytes <= QUICK_BYTES;
         let ready = self.prepare(durability, work).and_then(|()| {
