@@ -2,10 +2,10 @@
 //! The adapter for SQLite: one file with a table per keyspace and a write log, one connection
 //! that writes and a pool of others that read.
 
+mod blocks;
 mod errors;
 mod files;
 mod journal;
-mod numbers;
 mod pool;
 mod recent;
 mod table;
@@ -26,9 +26,9 @@ use crate::engine::Engine;
 use crate::error::{Error, ErrorKind, Result};
 use crate::sqlite::files::{Files, Role};
 use crate::sqlite::journal::Journal;
-use crate::sqlite::numbers::next_number;
-use crate::sqlite::pool::{Pool, SqliteSnapshot, Start, read_sequence, run};
+use crate::sqlite::pool::{Pool, SqliteSnapshot, Start, read_sequence};
 use crate::sqlite::table::{SqliteTable, TableInfo};
+use crate::sqlite::writer::WriteConnection;
 
 /// Older releases can damage a file while one connection writes and another copies the log.
 const OLDEST_VERSION: i32 = 3_051_003;
@@ -63,7 +63,9 @@ impl Sqlite {
         let cache_bytes = (options.cache_bytes.unwrap_or(0) / 4).max(WRITER_CACHE);
         let writer = files.open_writer(cache_bytes)?;
         let tables = TableInfo::load(&writer)?.into_iter();
-        let tables = tables.map(|table| (table.name.clone(), Arc::new(table)));
+        let tables: Vec<_> = tables.map(Arc::new).collect();
+        let writer = WriteConnection::new(writer, &tables)?;
+        let tables = tables.into_iter().map(|table| (table.name.clone(), table));
         let tables = tables.collect();
         let copier = files.connect(Role::Copier)?;
         // A connection that has read nothing yet does not know that there is a log to copy.
@@ -108,21 +110,14 @@ impl State {
     }
 
     fn start(&self) -> Result<Start> {
-        (self.pool).start(|| self.journal.recent.view(&self.journal.numbers))
+        self.pool.start(|| self.journal.recent.view())
     }
 
     /// Transactions need not know of it, since none conflicts with it. It takes turns with the
     /// commits, so that it does not come between what a joined one has read and its rows.
     fn clear(&self, table: &TableInfo) -> Result<()> {
         let _lead = self.commits.lead();
-        let mut turn = self.journal.writer()?;
-        // It may write many pages, however short the statement is.
-        let (last, sequence, bytes) = (turn.sequence(), turn.next(1), usize::MAX);
-        turn.commit(Durability::Buffer, sequence, bytes, |connection| {
-            self.journal.recent.part(last, sequence);
-            run(connection, table.clear_sql())
-        })?;
-        drop(turn);
+        self.journal.writer()?.clear(table)?;
         self.journal.ask();
         Ok(())
     }
@@ -163,11 +158,9 @@ impl Engine for Sqlite {
         if let Some(table) = self.0.find(name) {
             return Ok(self.handle(table));
         }
-        let id = turn.next(1);
+        let id = turn.sequence() + 1;
         let table = Arc::new(TableInfo::new(id, name, options.small_rows));
-        turn.commit(Durability::Buffer, id, 0, |connection| {
-            table.create(connection)
-        })?;
+        turn.note(id, |connection| table.create(connection))?;
         let mut tables = (self.0.tables.write()).unwrap_or_else(PoisonError::into_inner);
         tables.insert(table.name.clone(), Arc::clone(&table));
         Ok(self.handle(table))
@@ -187,13 +180,13 @@ impl Engine for Sqlite {
     }
 
     fn sequence(&self) -> Result<u64> {
-        Ok(self.0.journal.numbers.last())
+        Ok(self.0.journal.recent.last())
     }
 
     fn raise_sequence(&self, least: u64) -> Result<()> {
         let mut turn = self.0.journal.writer()?;
         match least > turn.sequence() {
-            true => turn.commit(Durability::Buffer, next_number(least, 0), 0, |_| Ok(())),
+            true => turn.note(least, |_| Ok(())),
             false => Ok(()),
         }
     }
@@ -243,7 +236,7 @@ impl Engine for Sqlite {
     }
 
     fn buffer_bytes(&self) -> u64 {
-        0
+        self.0.journal.recent.bytes()
     }
 
     fn trim_journal(&self) -> Result<()> {
@@ -257,20 +250,6 @@ impl Applier for Sqlite {
     }
 
     fn apply(&self, commits: &mut [Writes<SqliteTable>], durability: Durability) -> Result<u64> {
-        let mut turn = self.0.journal.writer()?;
-        let (last, sequence) = (turn.sequence(), turn.next(commits.len()));
-        let bytes = commits.iter().map(|writes| writes.bytes).sum();
-        turn.commit(durability, sequence, bytes, |connection| {
-            for writes in &*commits {
-                for rows in (writes.rows).chunk_by(|one, next| one.table == next.table) {
-                    let table = &writes.tables[rows[0].table];
-                    table.info.write(connection, rows)?;
-                }
-            }
-            let crowd = || self.0.pool.has_crowd();
-            (self.0.journal.recent).add((last, sequence), commits, crowd);
-            Ok(())
-        })?;
-        Ok(sequence)
+        self.0.journal.writer()?.write(commits, durability)
     }
 }
