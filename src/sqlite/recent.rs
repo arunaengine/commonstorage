@@ -10,9 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 
 use byteview::ByteView;
-use xxhash_rust::xxh3::xxh3_64_with_seed;
 
-use crate::buffered::{KeyspaceId, Writes};
+use crate::changes::{KeyspaceId, Writes, key_hash};
 use crate::engine::KeyBounds;
 use crate::paged::{Page, PagedValue};
 use crate::sqlite::numbers::Numbers;
@@ -229,7 +228,7 @@ impl Layer {
 
     fn may_hold(&self, id: KeyspaceId, key: &[u8]) -> bool {
         self.filter.get().is_some_and(|words| {
-            let mut bits = filter_bits(id, key).into_iter();
+            let mut bits = filter_bits(key_hash(id, key)).into_iter();
             bits.all(|(word, bit)| words[word].load(Ordering::Relaxed) & bit != 0)
         })
     }
@@ -248,7 +247,7 @@ impl Layer {
                 let mut tables = self.rows.write().unwrap_or_else(PoisonError::into_inner);
                 let table = tables.entry(id).or_default();
                 for row in rows {
-                    for (word, bit) in filter_bits(id, &row.key) {
+                    for (word, bit) in filter_bits(row.hash) {
                         words[word].fetch_or(bit, Ordering::Relaxed);
                     }
                     let value = row.value.clone();
@@ -286,9 +285,8 @@ impl Versions {
     }
 }
 
-/// The words of a filter and their bits that stand for a key.
-fn filter_bits(id: KeyspaceId, key: &[u8]) -> [(usize, u64); 2] {
-    let hash = xxh3_64_with_seed(key, id);
+/// The words of a filter and their bits that stand for the hash of a key.
+fn filter_bits(hash: u64) -> [(usize, u64); 2] {
     [hash, hash >> 32].map(|part| {
         let part = part as usize;
         (part / 64 % FILTER_WORDS, 1 << (part % 64))

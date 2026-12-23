@@ -5,6 +5,7 @@
 #[cfg(feature = "tools")]
 pub mod backup;
 mod buffered;
+mod changes;
 mod config;
 mod database;
 mod engine;

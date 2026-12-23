@@ -2,14 +2,11 @@
 //! The last version of each key that was written lately. It spares a reader the search through all
 //! rows that a database holds in memory in their order, and any row may be missing here.
 
-use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{PoisonError, RwLock};
 
 use byteview::ByteView;
-use xxhash_rust::xxh3::xxh3_64_with_seed;
 
-use crate::buffered::KeyspaceId;
+use crate::changes::{HashedKeys, KeyspaceId, Write, key_hash};
 
 /// Parts of the rows, so that threads seldom wait for each other.
 const PARTS: usize = 64;
@@ -35,7 +32,7 @@ struct Generations {
 }
 
 /// Rows by the hash of their key. Of two keys with one hash only the later one is known.
-type Versions = HashMap<u64, Version, BuildHasherDefault<KeyHash>>;
+type Versions = HashedKeys<Version>;
 
 struct Version {
     keyspace: KeyspaceId,
@@ -62,7 +59,7 @@ impl WrittenRows {
         key: &[u8],
         sequence: u64,
     ) -> Option<Option<ByteView>> {
-        let hash = xxh3_64_with_seed(key, keyspace);
+        let hash = key_hash(keyspace, key);
         let rows = self.part(hash).read();
         let rows = rows.unwrap_or_else(PoisonError::into_inner);
         // What the new ones know under a hash is later than anything the old ones do.
@@ -71,16 +68,10 @@ impl WrittenRows {
         (same && row.sequence <= sequence).then(|| row.value.clone())
     }
 
-    /// Notes a write of the commit `sequence`. All writes have to be noted in their order, each
-    /// before a reader can show it and expect it here.
-    pub(crate) fn note(
-        &self,
-        keyspace: KeyspaceId,
-        key: ByteView,
-        value: Option<ByteView>,
-        sequence: u64,
-    ) {
-        let hash = xxh3_64_with_seed(&key, keyspace);
+    /// Notes a write of the commit `sequence` and takes its value. All writes have to be noted in
+    /// their order, each before a reader can show it and expect it here.
+    pub(crate) fn note(&self, keyspace: KeyspaceId, row: &mut Write, sequence: u64) {
+        let (key, value, hash) = (row.key.clone(), row.value.take(), row.hash);
         let rows = self.part(hash).write();
         let mut rows = rows.unwrap_or_else(PoisonError::into_inner);
         rows.bytes += ROW_BYTES + key.len() + value.as_ref().map_or(0, |value| value.len());
@@ -109,27 +100,18 @@ impl WrittenRows {
     }
 }
 
-/// Takes a number that is a hash already as it is.
-#[derive(Default)]
-struct KeyHash(u64);
-
-impl Hasher for KeyHash {
-    fn write(&mut self, bytes: &[u8]) {
-        self.0 = xxh3_64_with_seed(bytes, self.0);
-    }
-
-    fn write_u64(&mut self, hash: u64) {
-        self.0 = hash;
-    }
-
-    fn finish(&self) -> u64 {
-        self.0
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{PARTS, ROW_BYTES, WrittenRows, xxh3_64_with_seed};
+    use super::{ByteView, PARTS, ROW_BYTES, Write, WrittenRows, key_hash};
+
+    fn row(keyspace: u64, key: &[u8], value: Option<ByteView>) -> Write {
+        Write {
+            table: 0,
+            key: key.into(),
+            value,
+            hash: key_hash(keyspace, key),
+        }
+    }
 
     /// A row is the last version or unknown, however many generations have passed since.
     #[test]
@@ -144,12 +126,8 @@ mod tests {
                 sequence % 5
             };
             let value = (sequence % 7 > 0).then(|| sequence.to_be_bytes().into());
-            rows.note(
-                sequence % 2,
-                key.to_be_bytes().into(),
-                value.clone(),
-                sequence,
-            );
+            let mut row = row(sequence % 2, &key.to_be_bytes(), value.clone());
+            rows.note(sequence % 2, &mut row, sequence);
             let find = |keyspace, state| rows.find(keyspace, &key.to_be_bytes(), state);
             for state in [sequence, u64::MAX] {
                 let found = find(sequence % 2, state);
@@ -169,11 +147,8 @@ mod tests {
     #[test]
     fn hashes_may_clash() {
         let rows = WrittenRows::new(1 << 20);
-        rows.note(1, "stored".into(), Some("row".into()), 1);
-        let (stored, other) = (
-            xxh3_64_with_seed(b"stored", 1),
-            xxh3_64_with_seed(b"other", 1),
-        );
+        rows.note(1, &mut row(1, b"stored", Some("row".into())), 1);
+        let (stored, other) = (key_hash(1, b"stored"), key_hash(1, b"other"));
         let version = (rows.part(stored).write().unwrap().new).remove(&stored);
         (rows.part(other).write().unwrap().new).insert(other, version.unwrap());
         assert_eq!(rows.find(1, b"other", 1), None);
