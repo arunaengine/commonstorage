@@ -469,8 +469,8 @@ impl Journal {
         let mut copier = lock(&self.copier);
         drop((self.rows.write().unwrap_or_else(PoisonError::into_inner)).take());
         drop((self.file.write().unwrap_or_else(PoisonError::into_inner)).take());
-        let broken = self.broken.load(Ordering::Acquire);
-        if broken {
+        let copied = self.copy_last(writer.connection());
+        if copied.is_err() {
             // The last connection would sync a log with a hole and then copy it.
             let keep = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
             let _ = writer.connection().set_db_config(keep, true);
@@ -481,10 +481,21 @@ impl Journal {
             drop(std::mem::replace(connection, empty));
         }
         self.recent.close();
-        match broken {
-            true => Err(Error::refused()),
-            false => Ok(()),
+        copied
+    }
+
+    /// Copies what is left in the log. SQLite does so too when the last connection closes, but it
+    /// tells nobody if that fails.
+    fn copy_last(&self, writer: &Connection) -> Result<()> {
+        if self.broken.load(Ordering::Acquire) {
+            return Err(Error::refused());
         }
+        #[cfg(test)]
+        crate::gate::pause("copying last");
+        let copied = writer.wal_checkpoint_v2(DEFAULT_NAME, CheckpointMode::FULL);
+        copied
+            .map(drop)
+            .map_err(|error| self.fail(named_error(error)))
     }
 }
 

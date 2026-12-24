@@ -1325,6 +1325,22 @@ fn late_failure_told() {
     copy.join().unwrap();
 }
 
+/// A close tells when it cannot copy the end of the log, and the next open finds all rows there.
+#[test]
+fn last_copy_told() {
+    let place = Place::new();
+    let adapter = place.adapter();
+    put(&adapter, &table(&adapter), 1, vec![7; 9]).unwrap();
+    let writer = adapter.0.journal.writer().unwrap();
+    let interrupt = writer.connection().get_interrupt_handle();
+    drop(writer);
+    let hook = move || interrupt.interrupt();
+    PAUSE.set(Some(("copying last", Box::new(hook))));
+    Engine::close(&adapter).unwrap_err();
+    let found = rows(&place.open(), "rows").get(1_u32.to_be_bytes());
+    assert_eq!(found.unwrap().as_deref(), Some(&[7; 9][..]));
+}
+
 /// The thread of the log owns no reader while it lets them go on. The database would end with the
 /// last one, and that waits for this thread.
 #[test]
