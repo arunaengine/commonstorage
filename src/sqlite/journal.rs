@@ -467,7 +467,8 @@ impl Journal {
         crate::gate::pause("closing");
         // A copy or sync that still runs ends before the look at what has failed.
         let mut copier = lock(&self.copier);
-        drop((self.rows.write().unwrap_or_else(PoisonError::into_inner)).take());
+        // SQLite loses its locks when this file closes, so it stays until no connection is left.
+        let _rows = (self.rows.write().unwrap_or_else(PoisonError::into_inner)).take();
         drop((self.file.write().unwrap_or_else(PoisonError::into_inner)).take());
         let copied = self.copy_last(writer.connection());
         if copied.is_err() {

@@ -1341,6 +1341,26 @@ fn last_copy_told() {
     assert_eq!(found.unwrap().as_deref(), Some(&[7; 9][..]));
 }
 
+/// No other process may open the file before the last connection of a close is gone.
+#[cfg(target_os = "linux")]
+#[test]
+fn close_keeps_lock() {
+    use std::os::unix::fs::MetadataExt;
+    let place = Place::new();
+    let adapter = place.adapter();
+    let inode = place.file("database.sqlite").metadata().unwrap().ino();
+    let locked = move || {
+        let locks = std::fs::read_to_string("/proc/locks").unwrap();
+        locks.contains(&format!(":{inode} "))
+    };
+    assert!(locked());
+    let (told, seen) = mpsc::channel();
+    let hook = move || told.send(locked()).unwrap();
+    PAUSE.set(Some(("copying last", Box::new(hook))));
+    Engine::close(&adapter).unwrap();
+    assert!(seen.recv().unwrap());
+}
+
 /// The thread of the log owns no reader while it lets them go on. The database would end with the
 /// last one, and that waits for this thread.
 #[test]
