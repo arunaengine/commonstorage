@@ -225,12 +225,14 @@ impl Journal {
     /// to copy, and that is while a commit waits.
     fn copy_once(&self) -> Result<(u32, u32)> {
         let turn = self.writer()?;
+        self.readers.keep_clear(true);
         self.readers.clear();
         // SQLite notes only four places in the log. If all have readers, the first to begin again
         // meets an old one, and the others make room for it.
         for _ in 0..2 {
             self.readers.renew(self.recent.begun());
         }
+        self.readers.keep_clear(false);
         drop(turn);
         let mut tries = 1;
         let done = loop {
