@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Runs the contract of the README against every adapter this build has.
+//! Runs the rules of `CONTRACT.md` against every adapter this build has.
 
 #![recursion_limit = "256"]
 #![cfg_attr(not(any(feature = "fjall", feature = "sqlite")), allow(dead_code))]

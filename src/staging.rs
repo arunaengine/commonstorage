@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::config::DatabaseKind;
 use crate::error::{Error, ErrorKind, Result};
 
-/// Start of the names this crate gives to unfinished folders. The README tells users to look
+/// Start of the names this crate gives to unfinished folders. `CONTRACT.md` tells users to look
 /// for it.
 pub(crate) const UNFINISHED: &str = ".unfinished-";
 
