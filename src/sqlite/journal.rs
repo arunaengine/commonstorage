@@ -28,10 +28,11 @@ const LEAST_BYTES: u64 = 1 << 20;
 const LAYER_PART: u64 = 4;
 /// Tries to copy the log. The commit in the way of one needs some microseconds.
 const COPY_TRIES: usize = 1_000;
-/// Tries to copy the rest of a full log while no reader needs an older state, and the pause before
-/// the next one if a reader that is just beginning or ending was in the way.
-const MARK_TRIES: usize = 20;
+/// Tries to copy the rest of a full log while no reader needs an older state. A reader that is just
+/// beginning or ending is awaited for some moments.
+const MARK_TRIES: usize = 3;
 const MARK_PAUSE: Duration = Duration::from_millis(1);
+const MARK_PATIENCE: Duration = Duration::from_millis(20);
 /// Copies of a full log one after another, each of what was written during the one before. Little
 /// is left then for the commit that starts it again.
 const PASSES: usize = 8;
@@ -81,9 +82,11 @@ pub(crate) struct Journal {
 /// What the thread has to do.
 #[derive(Default)]
 struct Work {
-    /// Frames in the log after the last commit, and how many of them it has written.
+    /// Frames in the log after the last commit, and how many times it has started again.
     frames: u32,
-    added: u32,
+    starts: u64,
+    /// Frames for which the commits have not waited yet.
+    owed: f64,
     /// Frames at which the log is copied next.
     due: u32,
     /// Frames of the log that are copied, and how many the last long copy managed in a second.
@@ -99,22 +102,24 @@ struct Work {
 impl Work {
     /// Takes in a copy that has come up to the frame `copied`. A short one tells nothing about the
     /// disk.
-    fn note_copy(&mut self, copied: u32, took: Duration) {
-        let done = copied.checked_sub(self.copied).unwrap_or(copied);
+    fn note_copy(&mut self, copied: u32, took: Duration, limit: u32) {
+        let done = copied.saturating_sub(self.copied);
         self.copied = copied;
-        if done >= REST_FRAMES {
+        if done >= REST_FRAMES.min(limit / 4) {
             self.pace = f64::from(done) / took.as_secs_f64().max(0.001);
         }
     }
 
-    /// How long the next commit waits. A long log grows half as fast as it is copied then, so each
-    /// copy leaves less than the one before, until a commit can copy the rest.
-    fn slowed(&self, limit: u32) -> Duration {
+    /// How long the next commit waits, which pays for frames that others have written. A long log
+    /// grows half as fast as it is copied then, so each copy leaves less than the one before.
+    fn pay(&mut self, limit: u32) -> Duration {
         if self.frames / limit < LONG_LOG || self.pace == 0.0 {
+            self.owed = 0.0;
             return Duration::ZERO;
         }
-        let slowed = Duration::from_secs_f64(2.0 * f64::from(self.added) / self.pace);
-        slowed.min(MOST_SLOWED)
+        let slowed = Duration::from_secs_f64(2.0 * self.owed / self.pace).min(MOST_SLOWED);
+        self.owed -= slowed.as_secs_f64() * self.pace / 2.0;
+        slowed
     }
 }
 
@@ -251,7 +256,6 @@ impl Journal {
     /// Copies the rows of the log once and syncs them. SQLite would do so only when nothing is left
     /// to copy, and that is while a commit waits.
     fn copy_once(&self) -> Result<(u32, u32)> {
-        let begun = Instant::now();
         let turn = self.writer()?;
         self.readers.keep_clear(true);
         self.readers.clear();
@@ -261,7 +265,9 @@ impl Journal {
             self.readers.renew(self.recent.begun());
         }
         self.readers.keep_clear(false);
+        let starts = lock(&self.work).starts;
         drop(turn);
+        let begun = Instant::now();
         let mut tries = 1;
         let done = loop {
             let checkpoint = self.checkpoint(&lock(&self.copier));
@@ -280,15 +286,28 @@ impl Journal {
         if let Some(rows) = &*rows {
             rows.sync_data().map_err(|error| self.fail(error.into()))?;
         }
-        lock(&self.work).note_copy(done.1, begun.elapsed());
+        let mut work = lock(&self.work);
+        if work.starts != starts {
+            // It tells about a log that a commit has started again meanwhile.
+            return Ok((0, 0));
+        }
+        work.note_copy(done.1, begun.elapsed(), self.limit);
         Ok(done)
     }
 
     /// Slows down the next commit if the log grows faster than it can be copied. The copy may need
     /// the turn to write meanwhile. A snapshot that holds the log costs space and no time.
     pub(crate) fn slow_down(&self) {
-        let slowed = lock(&self.work).slowed(self.limit);
-        if !slowed.is_zero() && self.held.load(Ordering::Acquire) == 0 {
+        let mut work = lock(&self.work);
+        if self.held.load(Ordering::Acquire) > 0 {
+            work.owed = 0.0;
+            return;
+        }
+        let slowed = work.pay(self.limit);
+        drop(work);
+        if !slowed.is_zero() {
+            // The next copy begins at once, and with it a new look at the speed of the disk.
+            self.ask();
             std::thread::sleep(slowed);
         }
     }
@@ -318,22 +337,26 @@ impl Journal {
         self.readers.clear();
         // Readers that began before the copy hold a place in the log until they begin again.
         self.readers.renew(begun);
-        let mut before = 0;
-        for _ in 0..MARK_TRIES {
+        let (mut tries, mut before, mut blocked) = (0, 0, None);
+        while tries < MARK_TRIES {
             // An error that endangers the commit has stopped all writes.
             let Ok((frames, copied)) = self.checkpoint(&copier) else {
                 break;
             };
+            lock(&self.work).copied = copied;
             self.readers.renew(begun);
-            if copied == frames {
+            if copied > before {
+                (tries, before, blocked) = (tries + 1, copied, None);
+            }
+            if copied == frames || self.oldest_reader().is_some_and(is_older) {
                 break;
             }
-            if copied == before {
-                #[cfg(test)]
-                crate::gate::pause("blocked");
-                std::thread::sleep(MARK_PAUSE);
+            #[cfg(test)]
+            crate::gate::pause("blocked");
+            if blocked.get_or_insert_with(Instant::now).elapsed() > MARK_PATIENCE {
+                break;
             }
-            before = copied;
+            std::thread::sleep(MARK_PAUSE);
         }
         self.readers.keep_clear(false);
     }
@@ -460,11 +483,12 @@ impl Journal {
         let mut work = lock(&self.work);
         if frames < work.frames {
             work.due = self.limit / 2;
+            (work.copied, work.starts, work.owed) = (0, work.starts + 1, 0.0);
             // Its file may be longer than it has to be.
             work.asked = true;
             self.wake.notify_all();
         }
-        work.added = frames.saturating_sub(work.frames);
+        work.owed += f64::from(frames.saturating_sub(work.frames));
         work.frames = frames;
         if frames >= work.due {
             work.grown = true;
@@ -561,23 +585,24 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use super::*;
 
-    /// Commits write half as much as is copied once the log is twice too long, and wait no longer
-    /// than half a second.
+    /// Commits write half as much as is copied once the log is twice too long. None waits longer
+    /// than half a second, and the next ones pay for the rest.
     #[test]
     fn commits_follow_copies() {
+        const LIMIT: u32 = 10_000;
         let mut work = Work::default();
-        work.note_copy(100_000, Duration::from_secs(100));
-        work.added = 50;
-        work.frames = 1_999;
-        assert_eq!(work.slowed(1_000), Duration::ZERO);
-        work.frames = 2_000;
-        assert_eq!(work.slowed(1_000), Duration::from_millis(100));
-        work.added = 100_000;
-        assert_eq!(work.slowed(1_000), MOST_SLOWED);
-        // A short copy says nothing, and a log that has started again counts from its beginning.
-        work.note_copy(100_010, Duration::from_secs(100));
-        work.note_copy(50_000, Duration::from_secs(1));
-        work.added = 50;
-        assert_eq!(work.slowed(1_000), Duration::from_millis(2));
+        work.note_copy(100_000, Duration::from_secs(100), LIMIT);
+        (work.frames, work.owed) = (19_999, 50.0);
+        assert_eq!(work.pay(LIMIT), Duration::ZERO);
+        (work.frames, work.owed) = (20_000, 50.0);
+        assert_eq!(work.pay(LIMIT), Duration::from_millis(100));
+        assert_eq!(work.pay(LIMIT), Duration::ZERO);
+        work.owed = 300.0;
+        assert_eq!(work.pay(LIMIT), MOST_SLOWED);
+        assert_eq!(work.pay(LIMIT), Duration::from_millis(100));
+        // A short copy says nothing about the disk.
+        work.note_copy(100_010, Duration::from_secs(100), LIMIT);
+        work.owed = 50.0;
+        assert_eq!(work.pay(LIMIT), Duration::from_millis(100));
     }
 }
