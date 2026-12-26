@@ -962,6 +962,36 @@ fn slow_copies_suffice() {
     assert!(restarts.count() > 2, "{lengths:?}");
 }
 
+/// SQLite notes four places in the log where readers are. With several readers at each of them, one
+/// copy still gets past all, and the log starts again beside them.
+#[test]
+fn crowded_places_passed() {
+    let place = Place::new();
+    let adapter = place.adapter();
+    let table = table(&adapter);
+    adapter.0.journal.stop();
+    for number in 0..5 {
+        put(&adapter, &table, number, vec![1; LIMIT as usize / 4]).unwrap();
+    }
+    let mut open = Vec::new();
+    for number in 0..4_u32 {
+        put(&adapter, &table, 9, vec![number as u8; 100]).unwrap();
+        for _ in 0..2 {
+            open.push((number, adapter.snapshot().unwrap()));
+        }
+    }
+    put(&adapter, &table, 5, vec![1; LIMIT as usize / 3]).unwrap();
+    let frames = || adapter.0.journal.writer().unwrap().frames().unwrap();
+    let before = frames();
+    adapter.0.journal.copy().unwrap();
+    put(&adapter, &table, 6, vec![2; 100]).unwrap();
+    assert!(frames() < before, "{} after {before} frames", frames());
+    for (number, snapshot) in &open {
+        let stored = Reader::get(snapshot, &table, &9_u32.to_be_bytes()).unwrap();
+        assert!(stored.unwrap() == vec![*number as u8; 100].into());
+    }
+}
+
 /// The file of a long log that has started again is cut in steps while commits go on. None of them
 /// is lost, also not by a crash.
 #[test]

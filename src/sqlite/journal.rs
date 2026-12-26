@@ -226,7 +226,11 @@ impl Journal {
     fn copy_once(&self) -> Result<(u32, u32)> {
         let turn = self.writer()?;
         self.readers.clear();
-        self.readers.renew(self.recent.begun());
+        // SQLite notes only four places in the log. If all have readers, the first to begin again
+        // meets an old one, and the others make room for it.
+        for _ in 0..2 {
+            self.readers.renew(self.recent.begun());
+        }
         drop(turn);
         let mut tries = 1;
         let done = loop {
