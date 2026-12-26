@@ -299,7 +299,12 @@ fn kill_often(kind: DatabaseKind, durability: &str) {
         assert!(found >= before, "{found} after {before} in round {round}");
         before = found;
     }
-    assert!(before > 1_000, "only {before} documents were written");
+    // Each confirmed commit has one document at least, however slow the disk is.
+    let least: usize = CONFIRMED.iter().cycle().take(ROUNDS).sum();
+    assert!(
+        before >= least as u64,
+        "only {before} documents were written"
+    );
 }
 
 #[cfg(feature = "fjall")]
