@@ -992,6 +992,37 @@ fn crowded_places_passed() {
     }
 }
 
+/// A reader that is just ending while a commit wants to start the log again delays that by moments
+/// and does not prevent it.
+#[test]
+fn ending_reader_awaited() {
+    let place = Place::new();
+    let adapter = place.adapter();
+    let table = table(&adapter);
+    let journal = &adapter.0.journal;
+    journal.stop();
+    for number in 0..5 {
+        put(&adapter, &table, number, vec![1; LIMIT as usize / 4]).unwrap();
+    }
+    let reader = adapter.0.pool.take().unwrap().connection;
+    run(&reader, "BEGIN").unwrap();
+    crate::sqlite::pool::read_sequence(&reader).unwrap();
+    put(&adapter, &table, 9, vec![2; 100]).unwrap();
+    journal.copy().unwrap();
+    let frames = || journal.writer().unwrap().frames().unwrap();
+    let before = frames();
+    PAUSE.set(Some((
+        "blocked",
+        Box::new(move || run(&reader, "COMMIT").unwrap()),
+    )));
+    put(&adapter, &table, 9, vec![3; 100]).unwrap();
+    assert!(
+        PAUSE.take().is_none(),
+        "the reader was not in the way at all"
+    );
+    assert!(frames() < before, "{} after {before} frames", frames());
+}
+
 /// The file of a long log that has started again is cut in steps while commits go on. None of them
 /// is lost, also not by a crash.
 #[test]

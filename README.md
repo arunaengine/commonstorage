@@ -187,7 +187,8 @@ alive. They do no harm to the new database.
   later state of the file, and a log that has reached `journal_bytes` starts again from its beginning.
 - Commits do not wait for snapshots. One that stays open while four layers fill up costs disk space and not time. The log
   grows until it ends, and as long as the next such snapshot always begins before the last one ends. If the disk is too
-  slow for all that is written, a log of three times its limit slows down commits by up to 80 milliseconds each.
+  slow for all that is written, a log of twice its limit slows down commits, by up to half a second each, until it has
+  been copied.
 
 ## Known faults of Fjall 3.1.13
 

@@ -5,7 +5,7 @@
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::config::DbConfig;
 use rusqlite::wal::CheckpointMode;
@@ -28,18 +28,18 @@ const LEAST_BYTES: u64 = 1 << 20;
 const LAYER_PART: u64 = 4;
 /// Tries to copy the log. The commit in the way of one needs some microseconds.
 const COPY_TRIES: usize = 1_000;
-/// Tries to copy the rest of a full log while no reader needs an older state.
-const MARK_TRIES: usize = 3;
+/// Tries to copy the rest of a full log while no reader needs an older state, and the pause before
+/// the next one if a reader that is just beginning or ending was in the way.
+const MARK_TRIES: usize = 20;
+const MARK_PAUSE: Duration = Duration::from_millis(1);
 /// Copies of a full log one after another, each of what was written during the one before. Little
 /// is left then for the commit that starts it again.
 const PASSES: usize = 8;
 /// Frames that may be left, about eight megabytes. The commit has to sync them twice.
 const REST_FRAMES: u32 = 2048;
-/// How many times longer than a full one the log may be before commits slow down, and by how much
-/// for each frame that one has written and each time more.
+/// How many times longer than a full one the log is when commits slow down, and by how much at most.
 const LONG_LOG: u32 = 2;
-const SLOWED: Duration = Duration::from_micros(4);
-const MOST_SLOWED: Duration = Duration::from_millis(80);
+const MOST_SLOWED: Duration = Duration::from_millis(500);
 /// Bytes that are cut off a log file at once. SQLite would cut it in one go within a commit, and
 /// some file systems need half a second for a few gigabytes.
 const CUT_BYTES: u64 = if cfg!(test) { 1 << 20 } else { 64 << 20 };
@@ -86,11 +86,36 @@ struct Work {
     added: u32,
     /// Frames at which the log is copied next.
     due: u32,
+    /// Frames of the log that are copied, and how many the last long copy managed in a second.
+    copied: u32,
+    pace: f64,
     grown: bool,
     asked: bool,
     stopped: bool,
     #[cfg(test)]
     running: bool,
+}
+
+impl Work {
+    /// Takes in a copy that has come up to the frame `copied`. A short one tells nothing about the
+    /// disk.
+    fn note_copy(&mut self, copied: u32, took: Duration) {
+        let done = copied.checked_sub(self.copied).unwrap_or(copied);
+        self.copied = copied;
+        if done >= REST_FRAMES {
+            self.pace = f64::from(done) / took.as_secs_f64().max(0.001);
+        }
+    }
+
+    /// How long the next commit waits. A long log grows half as fast as it is copied then, so each
+    /// copy leaves less than the one before, until a commit can copy the rest.
+    fn slowed(&self, limit: u32) -> Duration {
+        if self.frames / limit < LONG_LOG || self.pace == 0.0 {
+            return Duration::ZERO;
+        }
+        let slowed = Duration::from_secs_f64(2.0 * f64::from(self.added) / self.pace);
+        slowed.min(MOST_SLOWED)
+    }
 }
 
 impl Journal {
@@ -226,6 +251,7 @@ impl Journal {
     /// Copies the rows of the log once and syncs them. SQLite would do so only when nothing is left
     /// to copy, and that is while a commit waits.
     fn copy_once(&self) -> Result<(u32, u32)> {
+        let begun = Instant::now();
         let turn = self.writer()?;
         self.readers.keep_clear(true);
         self.readers.clear();
@@ -254,20 +280,16 @@ impl Journal {
         if let Some(rows) = &*rows {
             rows.sync_data().map_err(|error| self.fail(error.into()))?;
         }
+        lock(&self.work).note_copy(done.1, begun.elapsed());
         Ok(done)
     }
 
     /// Slows down the next commit if the log grows faster than it can be copied. The copy may need
     /// the turn to write meanwhile. A snapshot that holds the log costs space and no time.
     pub(crate) fn slow_down(&self) {
-        let (frames, added) = {
-            let work = lock(&self.work);
-            (work.frames, work.added)
-        };
-        let times = (frames / self.limit).saturating_sub(LONG_LOG);
-        if times > 0 && self.held.load(Ordering::Acquire) == 0 {
-            let slowed = SLOWED.saturating_mul(added.saturating_mul(times));
-            std::thread::sleep(slowed.min(MOST_SLOWED));
+        let slowed = lock(&self.work).slowed(self.limit);
+        if !slowed.is_zero() && self.held.load(Ordering::Acquire) == 0 {
+            std::thread::sleep(slowed);
         }
     }
 
@@ -289,6 +311,7 @@ impl Journal {
         self.readers.clear();
         // Readers that began before the copy hold a place in the log until they begin again.
         self.readers.renew(begun);
+        let mut before = 0;
         for _ in 0..MARK_TRIES {
             // An error that endangers the commit has stopped all writes.
             let Ok((frames, copied)) = self.checkpoint(&copier) else {
@@ -298,6 +321,12 @@ impl Journal {
             if copied == frames {
                 break;
             }
+            if copied == before {
+                #[cfg(test)]
+                crate::gate::pause("blocked");
+                std::thread::sleep(MARK_PAUSE);
+            }
+            before = copied;
         }
         self.readers.keep_clear(false);
     }
@@ -519,4 +548,29 @@ impl Drop for Journal {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Commits write half as much as is copied once the log is twice too long, and wait no longer
+    /// than half a second.
+    #[test]
+    fn commits_follow_copies() {
+        let mut work = Work::default();
+        work.note_copy(100_000, Duration::from_secs(100));
+        work.added = 50;
+        work.frames = 1_999;
+        assert_eq!(work.slowed(1_000), Duration::ZERO);
+        work.frames = 2_000;
+        assert_eq!(work.slowed(1_000), Duration::from_millis(100));
+        work.added = 100_000;
+        assert_eq!(work.slowed(1_000), MOST_SLOWED);
+        // A short copy says nothing, and a log that has started again counts from its beginning.
+        work.note_copy(100_010, Duration::from_secs(100));
+        work.note_copy(50_000, Duration::from_secs(1));
+        work.added = 50;
+        assert_eq!(work.slowed(1_000), Duration::from_millis(2));
+    }
 }
