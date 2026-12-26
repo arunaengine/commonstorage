@@ -3,11 +3,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{self, Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use byteview::ByteView;
 
-use crate::buffered::{Applier, Batch, Buffered, CommitLog, KeyspaceId, Writes};
+use crate::buffered::{Applier, Batch, Buffered, CommitLog};
+use crate::changes::{KeyspaceId, Writes};
 use crate::config::{Durability, KeyspaceOptions, Strengths};
 use crate::engine::{Engine, KeyBounds, Reader, Table};
 use crate::error::{Error, Result};
@@ -24,6 +26,7 @@ struct State {
     log: Arc<CommitLog<MemoryTable>>,
     /// How many open snapshots read each sequence.
     snapshots: Mutex<BTreeMap<u64, usize>>,
+    closed: AtomicBool,
 }
 
 #[derive(Default)]
@@ -175,6 +178,12 @@ impl Engine for Memory {
         Ok(())
     }
 
+    /// The rows stay until the last handle ends, but no range reads on.
+    fn close(&self) -> Result<()> {
+        self.0.closed.store(true, Ordering::Release);
+        Ok(())
+    }
+
     fn strengths(&self) -> Strengths {
         Strengths {
             cheap_syncs: true,
@@ -250,6 +259,11 @@ impl Table for MemoryTable {
     }
 
     fn clear(&self) -> Result<()> {
+        // In turn with the commits, as in the other adapters.
+        let _lead = self.database.0.log.lead();
+        if self.database.0.closed.load(Ordering::Acquire) {
+            return Err(Error::closed());
+        }
         let mut rows = self.database.0.write();
         let sequence = rows.sequence + 1;
         rows.sequence = sequence;
@@ -322,6 +336,9 @@ struct TableRows(MemorySnapshot, KeyspaceId);
 impl PageSource for TableRows {
     fn page(&self, bounds: KeyBounds<'_>, reverse: bool, limit: usize) -> Result<Page> {
         let Self(snapshot, id) = self;
+        if snapshot.0.database.0.closed.load(Ordering::Acquire) {
+            return Err(Error::closed());
+        }
         let rows = snapshot.0.database.0.read();
         let Some(table) = rows.tables.get(id) else {
             return Err(Error::deleted(&id.to_string()));
@@ -370,5 +387,23 @@ impl Reader<MemoryTable> for MemorySnapshot {
     fn range(&self, keyspace: &MemoryTable, bounds: KeyBounds<'_>) -> Rows {
         let source = TableRows(self.clone(), keyspace.id);
         Rows::paged(PagedRows::new(source, bounds))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::engine::{Engine, Table};
+    use crate::memory::Memory;
+    use crate::{ErrorKind, KeyspaceOptions};
+
+    /// A clear that waited for its turn behind a close changes nothing.
+    #[test]
+    fn closed_clear_fails() {
+        let database = Memory::default();
+        let table = database
+            .open_keyspace("rows", &KeyspaceOptions::default())
+            .unwrap();
+        database.close().unwrap();
+        assert_eq!(table.clear().unwrap_err().kind(), ErrorKind::Closed);
     }
 }

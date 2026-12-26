@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use byteview::ByteView;
 
-use crate::buffered::TableWrites;
+use crate::changes::TableWrites;
 use crate::engine::KeyBounds;
 use crate::read::{Row, Rows};
 

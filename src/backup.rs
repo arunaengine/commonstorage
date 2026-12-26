@@ -295,7 +295,7 @@ impl<W: Write> BackupWriter<W> {
     }
 
     /// Writes the files below `dir` in name order, keyed by relative path; a directory's key ends
-    /// with `/`. A `dir` that does not exist has no files. Names `skip` accepts and entries that vanish meanwhile are left out. `hold` runs
+    /// with `/`. A `dir` that does not exist has no files. Paths `skip` accepts and entries that vanish meanwhile are left out. `hold` runs
     /// for each top level directory, and its value is kept while that directory is read.
     pub fn tree<G>(
         &mut self,
@@ -329,10 +329,10 @@ impl<W: Write> BackupWriter<W> {
                 )
                 .into());
             };
-            if skip(&name) {
+            let path = format!("{relative}{name}");
+            if skip(&path) {
                 continue;
             }
-            let path = format!("{relative}{name}");
             let file_type = match entry.file_type() {
                 Ok(file_type) => file_type,
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
@@ -925,9 +925,11 @@ mod tests {
         std::fs::write(folder.path().join("b/file"), "inner").unwrap();
         std::fs::write(folder.path().join("b/file.lock"), "skipped").unwrap();
         std::fs::write(folder.path().join("a"), "outer").unwrap();
+        // The path tells it from the file of the same name in `b`.
+        std::fs::write(folder.path().join("file"), "skipped").unwrap();
         let mut writer = BackupWriter::new(Vec::new(), 1).unwrap();
         writer.begin_keyspace("files").unwrap();
-        let skip = |name: &str| name.ends_with(".lock");
+        let skip = |path: &str| path.ends_with(".lock") || path == "file";
         writer.tree(folder.path(), skip, |_| ()).unwrap();
         writer.end_keyspace().unwrap();
         let mut entries = Vec::new();

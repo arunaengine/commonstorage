@@ -2,12 +2,13 @@
 //! Batches and transactions that wait in memory, and the log that orders their commits and finds
 //! the reads that a later commit has changed.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use byteview::ByteView;
 
+use crate::changes::{Changes, HashedKeys, KeyspaceId, Writes, WrittenKeys, key_hash};
 use crate::config::Durability;
 use crate::database::Shared;
 use crate::engine::{Engine, KeyBounds, Reader, Table, Writer};
@@ -16,17 +17,15 @@ use crate::group::{CommitGroup, Member};
 use crate::overlay::Overlay;
 use crate::read::{Rows, value_size};
 
-/// Number of a keyspace, never used again after the keyspace is deleted.
-pub(crate) type KeyspaceId = u64;
-/// New value per key, or `None` where the row is removed.
-pub(crate) type TableWrites = BTreeMap<ByteView, Option<ByteView>>;
-
 /// A database whose commits wait in memory until it applies them, one group after another.
 pub(crate) trait Applier: Engine {
     fn log(&self) -> &Arc<CommitLog<Self::Keyspace>>;
 
-    /// Brings writes into the order that suits the database, before their commit waits.
-    fn arrange(_writes: &mut Writes<Self::Keyspace>) {}
+    /// Brings writes into the order that suits the database, before their commit waits. One with
+    /// transactions gets them sorted.
+    fn arrange(&self, writes: &mut Writes<Self::Keyspace>) {
+        writes.sort();
+    }
 
     /// Whether the database can take the writes now without waiting for its own upkeep.
     fn has_room(&self, _writes: &Writes<Self::Keyspace>) -> bool {
@@ -49,62 +48,6 @@ pub(crate) trait Applier: Engine {
     fn apply(&self, commits: &mut [Writes<Self::Keyspace>], durability: Durability) -> Result<u64>;
 }
 
-/// The writes of one commit in the order they were made.
-pub(crate) struct Writes<T> {
-    pub(crate) tables: Vec<T>,
-    pub(crate) rows: Vec<Write>,
-    pub(crate) bytes: usize,
-}
-
-pub(crate) struct Write {
-    /// Place of the keyspace among the tables.
-    pub(crate) table: usize,
-    pub(crate) key: ByteView,
-    pub(crate) value: Option<ByteView>,
-}
-
-impl<T: Table> Writes<T> {
-    fn new() -> Self {
-        Self {
-            tables: Vec::new(),
-            rows: Vec::new(),
-            bytes: 0,
-        }
-    }
-
-    #[inline]
-    fn push(&mut self, table: usize, key: ByteView, value: Option<ByteView>) {
-        self.bytes += key.len() + value.as_ref().map_or(0, |value| value.len());
-        self.rows.push(Write { table, key, value });
-    }
-
-    #[inline]
-    fn place(&mut self, table: &T) -> usize {
-        let known = |known: &T| known.id() == table.id();
-        // Neighbours are mostly of one keyspace.
-        if let Some(last) = self.rows.last()
-            && known(&self.tables[last.table])
-        {
-            return last.table;
-        }
-        self.tables.iter().position(known).unwrap_or_else(|| {
-            self.tables.push(table.clone());
-            self.tables.len() - 1
-        })
-    }
-
-    /// Adds every changed key to `written`.
-    fn note(&self, written: &mut WrittenKeys) {
-        let mut keys = vec![Vec::new(); self.tables.len()];
-        for row in &self.rows {
-            keys[row.table].push(row.key.clone());
-        }
-        for (table, keys) in self.tables.iter().zip(keys) {
-            written.entry(table.id()).or_default().extend(keys);
-        }
-    }
-}
-
 /// Writes without reads.
 pub(crate) struct Batch<E: Engine> {
     engine: E,
@@ -120,7 +63,7 @@ impl<E: Applier> Batch<E> {
     /// The writes as an adapter gets them, for tests of one alone.
     #[cfg(all(test, any(feature = "fjall", feature = "sqlite")))]
     pub(crate) fn into_writes(mut self) -> Writes<E::Keyspace> {
-        E::arrange(&mut self.writes);
+        self.engine.arrange(&mut self.writes);
         self.writes
     }
 }
@@ -128,8 +71,7 @@ impl<E: Applier> Batch<E> {
 impl<E: Applier> Writer<E::Keyspace> for Batch<E> {
     #[inline]
     fn write(&mut self, keyspace: &E::Keyspace, key: ByteView, value: Option<ByteView>) {
-        let table = self.writes.place(keyspace);
-        self.writes.push(table, key, value);
+        self.writes.push(keyspace, key, value);
     }
 
     fn commit(self, durability: Durability, owner: &Shared) -> Result<()> {
@@ -146,14 +88,31 @@ impl<E: Applier> Writer<E::Keyspace> for Batch<E> {
 pub(crate) struct Buffered<E: Engine> {
     engine: E,
     snapshot: E::Snapshot,
-    writes: Vec<(E::Keyspace, Arc<TableWrites>)>,
-    reads: Mutex<Vec<(KeyspaceId, ReadKeys)>>,
+    own: Changes<E::Keyspace>,
+    reads: Mutex<Reads>,
     ticket: Ticket<E::Keyspace>,
 }
 
-pub(crate) enum ReadKeys {
-    One(ByteView),
-    Range(Bound<ByteView>, Bound<ByteView>),
+/// What a transaction has read: the hash of each key, and ranges.
+#[derive(Default)]
+struct Reads {
+    keys: Vec<u64>,
+    ranges: Vec<ReadRange>,
+}
+
+struct ReadRange {
+    keyspace: KeyspaceId,
+    start: Bound<ByteView>,
+    end: Bound<ByteView>,
+}
+
+impl ReadRange {
+    fn bounds(&self) -> KeyBounds<'_> {
+        (
+            self.start.as_ref().map(|key| &**key),
+            self.end.as_ref().map(|key| &**key),
+        )
+    }
 }
 
 impl<E: Applier> Buffered<E> {
@@ -163,24 +122,62 @@ impl<E: Applier> Buffered<E> {
         Ok(Self {
             engine: engine.clone(),
             snapshot,
-            writes: Vec::new(),
+            own: Changes::new(),
             reads: Mutex::default(),
             ticket,
         })
     }
 
-    fn own_rows(&self, keyspace: &E::Keyspace) -> Option<&Arc<TableWrites>> {
-        let own = |(table, _): &&(E::Keyspace, _)| table.id() == keyspace.id();
-        self.writes.iter().find(own).map(|(_, rows)| rows)
+    /// Fails if a later commit wrote what this transaction has read, or `earlier` did, which
+    /// shares a commit with it.
+    pub(crate) fn check_joined(&mut self, earlier: &Self) -> Result<()> {
+        let reads = (self.reads.get_mut()).unwrap_or_else(PoisonError::into_inner);
+        let (keys, ranges) = (&reads.keys, &reads.ranges);
+        let changed = |range: &ReadRange| {
+            let written = earlier.own.range(range.keyspace, range.bounds());
+            written.is_some()
+        };
+        if keys.iter().any(|key| earlier.own.may_hold(*key)) || ranges.iter().any(changed) {
+            return Err(Error::conflict());
+        }
+        self.ticket.check(keys, ranges)
     }
 
-    fn own_value(&self, keyspace: &E::Keyspace, key: &[u8]) -> Option<&Option<ByteView>> {
-        self.own_rows(keyspace).and_then(|rows| rows.get(key))
+    /// Lays the writes of a transaction that shares the commit over those of the earlier ones.
+    pub(crate) fn append(&mut self, later: Self) {
+        self.own.append(later.own);
     }
 
-    fn note(&self, keyspace: &E::Keyspace, keys: ReadKeys) {
-        let mut reads = self.reads.lock().unwrap_or_else(PoisonError::into_inner);
-        reads.push((keyspace.id(), keys));
+    /// Commits for the caller that keeps all others out. What was read through this transaction
+    /// is the last state, so it needs no check.
+    pub(crate) fn commit_joined(self, durability: Durability, owner: &Shared) -> Result<()> {
+        let engine = self.engine.clone();
+        let mut commit = self.into_commit(durability);
+        commit.reads = None;
+        engine.arrange(&mut commit.writes);
+        let answers = engine.log().apply(&engine, owner, vec![commit]);
+        answers.into_iter().collect()
+    }
+
+    fn into_commit(self, durability: Durability) -> Commit<E::Keyspace> {
+        // Nothing is read any more. An open snapshot would hold up the upkeep that a commit may
+        // have to wait for.
+        drop(self.snapshot);
+        let reads = (self.reads.into_inner()).unwrap_or_else(PoisonError::into_inner);
+        Commit {
+            reads: Some((self.ticket, reads)),
+            writes: self.own.into_writes(),
+            durability,
+        }
+    }
+
+    fn reads(&self) -> MutexGuard<'_, Reads> {
+        self.reads.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn note(&self, keyspace: &E::Keyspace, key: &[u8]) {
+        let key = key_hash(keyspace.id(), key);
+        self.reads().keys.push(key);
     }
 }
 
@@ -190,24 +187,42 @@ impl<E: Applier> Reader<E::Keyspace> for Buffered<E> {
     }
 
     fn get(&self, keyspace: &E::Keyspace, key: &[u8]) -> Result<Option<ByteView>> {
-        self.note(keyspace, ReadKeys::One(key.into()));
-        match self.own_value(keyspace, key) {
+        self.note(keyspace, key);
+        match self.own.find(keyspace, key) {
             Some(value) => Ok(value.clone()),
             None => self.snapshot.get(keyspace, key),
         }
     }
 
+    fn get_many(&self, keyspace: &E::Keyspace, keys: &[&[u8]]) -> Result<Vec<Option<ByteView>>> {
+        let hash = |key: &&[u8]| key_hash(keyspace.id(), key);
+        self.reads().keys.extend(keys.iter().map(hash));
+        let own: Vec<_> = (keys.iter())
+            .map(|key| self.own.find(keyspace, key))
+            .collect();
+        let stored: Vec<_> = (keys.iter().zip(&own))
+            .filter(|(_, own)| own.is_none())
+            .map(|(key, _)| *key)
+            .collect();
+        let mut stored = self.snapshot.get_many(keyspace, &stored)?.into_iter();
+        let value = |own: Option<&Option<ByteView>>| match own {
+            Some(value) => value.clone(),
+            None => stored.next().flatten(),
+        };
+        Ok(own.into_iter().map(value).collect())
+    }
+
     fn contains_key(&self, keyspace: &E::Keyspace, key: &[u8]) -> Result<bool> {
-        self.note(keyspace, ReadKeys::One(key.into()));
-        match self.own_value(keyspace, key) {
+        self.note(keyspace, key);
+        match self.own.find(keyspace, key) {
             Some(value) => Ok(value.is_some()),
             None => self.snapshot.contains_key(keyspace, key),
         }
     }
 
     fn size_of(&self, keyspace: &E::Keyspace, key: &[u8]) -> Result<Option<u32>> {
-        self.note(keyspace, ReadKeys::One(key.into()));
-        match self.own_value(keyspace, key) {
+        self.note(keyspace, key);
+        match self.own.find(keyspace, key) {
             Some(value) => Ok(value.as_ref().map(|value| value_size(value))),
             None => self.snapshot.size_of(keyspace, key),
         }
@@ -215,72 +230,60 @@ impl<E: Applier> Reader<E::Keyspace> for Buffered<E> {
 
     /// The rows of the snapshot with this transaction's writes laid over them.
     fn range(&self, keyspace: &E::Keyspace, bounds: KeyBounds<'_>) -> Rows {
-        let range = ReadKeys::Range(bounds.0.map(Into::into), bounds.1.map(Into::into));
-        self.note(keyspace, range);
+        self.reads().ranges.push(ReadRange {
+            keyspace: keyspace.id(),
+            start: bounds.0.map(Into::into),
+            end: bounds.1.map(Into::into),
+        });
         let rows = self.snapshot.range(keyspace, bounds);
-        match self.own_rows(keyspace) {
-            Some(own) if own.range::<[u8], _>(bounds).next().is_some() => {
-                Rows::overlaid(Overlay::new(rows, Arc::clone(own), bounds))
-            }
-            _ => rows,
+        match self.own.range(keyspace.id(), bounds) {
+            Some(own) => Rows::overlaid(Overlay::new(rows, own, bounds)),
+            None => rows,
         }
     }
 }
 
 impl<E: Applier> Writer<E::Keyspace> for Buffered<E> {
     fn write(&mut self, keyspace: &E::Keyspace, key: ByteView, value: Option<ByteView>) {
-        let own = |(table, _): &(E::Keyspace, _)| table.id() == keyspace.id();
-        let place = self.writes.iter().position(own).unwrap_or_else(|| {
-            self.writes.push((keyspace.clone(), Arc::default()));
-            self.writes.len() - 1
-        });
-        // A range that is still read keeps the writes it began with.
-        Arc::make_mut(&mut self.writes[place].1).insert(key, value);
+        self.own.put(keyspace, key, value);
     }
 
     fn commit(self, durability: Durability, owner: &Shared) -> Result<()> {
-        // Nothing is read any more. An open snapshot would hold up the upkeep that a commit may
-        // have to wait for.
-        drop(self.snapshot);
-        let mut writes = Writes::new();
-        for (table, rows) in self.writes {
-            for (key, value) in Arc::unwrap_or_clone(rows) {
-                writes.push(writes.tables.len(), key, value);
-            }
-            writes.tables.push(table);
-        }
-        let reads = (self.reads.into_inner()).unwrap_or_else(PoisonError::into_inner);
-        let commit = Commit {
-            reads: Some((self.ticket, reads)),
-            writes,
-            durability,
-        };
-        self.engine.log().commit(&self.engine, owner, commit)
+        let engine = self.engine.clone();
+        engine
+            .log()
+            .commit(&engine, owner, self.into_commit(durability))
     }
 }
 
 /// What one caller wants to commit. Batches have read nothing.
 struct Commit<T> {
-    reads: Option<Reads<T>>,
+    reads: Option<(Ticket<T>, Reads)>,
     writes: Writes<T>,
     durability: Durability,
 }
 
-type Reads<T> = (Ticket<T>, Vec<(KeyspaceId, ReadKeys)>);
-type WrittenKeys = HashMap<KeyspaceId, BTreeSet<ByteView>>;
-
 /// Orders commits and remembers what each wrote while an older transaction is open.
 pub(crate) struct CommitLog<T> {
     group: CommitGroup<Commit<T>>,
-    state: Mutex<LogState>,
+    /// How many open transactions read each sequence.
+    open: Mutex<BTreeMap<u64, usize>>,
+    /// Only the caller that commits waits for it, and never for the lock above while it has it.
+    written: Mutex<Written>,
 }
 
+/// What the commits since the oldest open transaction have written.
 #[derive(Default)]
-struct LogState {
-    /// How many open transactions read each sequence.
-    open: BTreeMap<u64, usize>,
-    commits: BTreeMap<u64, WrittenKeys>,
+struct Written {
+    /// The last commit that wrote a key with this hash.
+    last: HashedKeys<u64>,
+    /// How many hashes were left when old ones were last removed.
+    kept: usize,
+    commits: BTreeMap<u64, Vec<WrittenKeys>>,
 }
+
+/// Hashes that may gather before old ones are looked for.
+const FEW_KEYS: usize = 10_000;
 
 /// Keeps the commits after `sequence` in the log until the transaction ends.
 struct Ticket<T> {
@@ -292,14 +295,14 @@ impl<T> Default for CommitLog<T> {
     fn default() -> Self {
         Self {
             group: CommitGroup::default(),
-            state: Mutex::default(),
+            open: Mutex::default(),
+            written: Mutex::default(),
         }
     }
 }
 
 impl<T: Table> CommitLog<T> {
     /// Waits until no commit runs and keeps all others waiting while the guard lives.
-    #[cfg(any(feature = "fjall", feature = "test-hooks"))]
     pub(crate) fn lead(&self) -> impl Drop + use<'_, T> {
         self.group.lead()
     }
@@ -315,10 +318,10 @@ impl<T: Table> CommitLog<T> {
         self: &Arc<Self>,
         open: impl FnOnce() -> Result<S>,
     ) -> Result<(S, Ticket<T>)> {
-        let mut state = self.lock();
+        let mut others = lock(&self.open);
         let snapshot = open()?;
         let sequence = snapshot.sequence();
-        *state.open.entry(sequence).or_default() += 1;
+        *others.entry(sequence).or_default() += 1;
         let log = Arc::clone(self);
         Ok((snapshot, Ticket { log, sequence }))
     }
@@ -330,7 +333,7 @@ impl<T: Table> CommitLog<T> {
         owner: &Shared,
         mut commit: Commit<T>,
     ) -> Result<()> {
-        E::arrange(&mut commit.writes);
+        engine.arrange(&mut commit.writes);
         while let Some(lead) = self.group.try_lead() {
             if engine.has_room(&commit.writes) {
                 // Another try helps after a conflict, but not once writes are refused.
@@ -363,20 +366,28 @@ impl<T: Table> CommitLog<T> {
         }
         let durability = commits.iter().map(|commit| commit.durability).max();
         let durability = durability.unwrap_or(Durability::Buffer);
-        let reading = commits.iter().any(|commit| commit.reads.is_some());
-        let mut earlier = WrittenKeys::new();
-        let mut writes = Vec::with_capacity(commits.len());
+        // A single commit has no later member that could have read what it writes.
+        let reading = commits.len() > 1 && commits.iter().any(|commit| commit.reads.is_some());
+        let mut earlier = HashedKeys::default();
+        let mut writes: Vec<Writes<T>> = Vec::with_capacity(commits.len());
         let mut answers = Vec::with_capacity(commits.len());
         for commit in commits {
-            let read = commit.reads.as_ref().map(|(_, reads)| reads.as_slice());
-            if overlaps(read.unwrap_or_default(), &earlier) {
+            let lost = commit.reads.as_ref().is_some_and(|(_, reads)| {
+                let written = |range: &ReadRange| {
+                    let touches = |one: &Writes<T>| one.touches(range.keyspace, range.bounds());
+                    writes.iter().any(touches)
+                };
+                reads.keys.iter().any(|key| earlier.contains_key(key))
+                    || reads.ranges.iter().any(written)
+            });
+            if lost {
                 answers.push(Err(Error::conflict()));
                 continue;
             }
             let checked = self.check(commit.reads);
             if checked.is_ok() {
                 if reading {
-                    commit.writes.note(&mut earlier);
+                    earlier.extend(commit.writes.rows.iter().map(|row| (row.hash, ())));
                 }
                 writes.push(commit.writes);
             }
@@ -412,7 +423,7 @@ impl<T: Table> CommitLog<T> {
         answers
     }
 
-    /// Applies `writes` as one commit.
+    /// Applies `writes` as one commit and takes them once it has succeeded.
     fn apply_joined<E: Applier<Keyspace = T>>(
         &self,
         engine: &E,
@@ -427,79 +438,91 @@ impl<T: Table> CommitLog<T> {
 
     /// Fails if a commit after the snapshot of a transaction wrote what it read. The transaction
     /// ends with it, so its own commit is not noted for it.
-    fn check(&self, reads: Option<Reads<T>>) -> Result<()> {
-        let Some((ticket, reads)) = reads else {
-            return Ok(());
-        };
-        let later = (Bound::Excluded(ticket.sequence), Bound::Unbounded);
-        let state = self.lock();
-        let changed = (state.commits.range(later)).any(|(_, written)| overlaps(&reads, written));
-        // Dropping the ticket takes the lock again.
-        drop(state);
-        match changed {
-            true => Err(Error::conflict()),
-            false => Ok(()),
-        }
+    fn check(&self, reads: Option<(Ticket<T>, Reads)>) -> Result<()> {
+        reads.map_or(Ok(()), |(ticket, reads)| {
+            ticket.check(&reads.keys, &reads.ranges)
+        })
     }
 
     /// Remembers a commit for open transactions that are older. One that began while it was
     /// applied may have missed it, so it is noted after.
-    fn note(&self, sequence: u64, writes: &[Writes<T>]) {
-        let missed = |state: &LogState| {
-            let oldest = state.open.keys().next();
-            oldest.is_some_and(|oldest| *oldest < sequence)
+    fn note(&self, sequence: u64, writes: &mut [Writes<T>]) {
+        let oldest = lock(&self.open).keys().next().copied();
+        let mut written = lock(&self.written);
+        let Some(oldest) = oldest.filter(|oldest| *oldest < sequence) else {
+            return written.clear();
         };
-        if !missed(&self.lock()) {
-            return;
+        written.forget(oldest);
+        for row in writes.iter().flat_map(|writes| &writes.rows) {
+            written.last.insert(row.hash, sequence);
         }
-        let mut written = WrittenKeys::new();
-        for writes in writes {
-            writes.note(&mut written);
-        }
-        let mut state = self.lock();
-        if missed(&state) {
-            state.commits.insert(sequence, written);
+        let taken = writes.iter_mut().map(|writes| {
+            let writes = std::mem::replace(writes, Writes::new());
+            WrittenKeys::new(writes)
+        });
+        written.commits.insert(sequence, taken.collect());
+    }
+}
+
+impl Written {
+    fn clear(&mut self) {
+        self.last.clear();
+        self.commits.clear();
+    }
+
+    /// Removes what no transaction with the snapshot `oldest` or a later one can conflict with.
+    fn forget(&mut self, oldest: u64) {
+        self.commits = self.commits.split_off(&(oldest + 1));
+        if self.last.len() > self.kept * 2 + FEW_KEYS {
+            self.last.retain(|_, sequence| *sequence > oldest);
+            self.kept = self.last.len();
         }
     }
 }
 
-impl<T> CommitLog<T> {
-    fn lock(&self) -> MutexGuard<'_, LogState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+impl<T> Ticket<T> {
+    /// Fails if a commit after the snapshot wrote what was read. The caller has the lead.
+    fn check(&self, keys: &[u64], ranges: &[ReadRange]) -> Result<()> {
+        let written = lock(&self.log.written);
+        let later = |key: &u64| {
+            let last = written.last.get(key);
+            last.is_some_and(|last| *last > self.sequence)
+        };
+        let commits = (Bound::Excluded(self.sequence), Bound::Unbounded);
+        let touched = |range: &ReadRange| {
+            let mut commits = written.commits.range(commits);
+            commits.any(|(_, writes)| {
+                let touches = |one: &WrittenKeys| one.touches(range.keyspace, range.bounds());
+                writes.iter().any(touches)
+            })
+        };
+        match keys.iter().any(later) || ranges.iter().any(touched) {
+            true => Err(Error::conflict()),
+            false => Ok(()),
+        }
     }
 }
 
 impl<T> Drop for Ticket<T> {
     fn drop(&mut self) {
-        let mut state = self.log.lock();
-        if let Some(count) = state.open.get_mut(&self.sequence) {
+        let mut open = lock(&self.log.open);
+        if let Some(count) = open.get_mut(&self.sequence) {
             *count -= 1;
             if *count == 0 {
-                state.open.remove(&self.sequence);
+                open.remove(&self.sequence);
             }
         }
-        // Only commits after the oldest open transaction can still conflict.
-        match state.open.keys().next().copied() {
-            Some(oldest) => state.commits = state.commits.split_off(&(oldest + 1)),
-            None => state.commits.clear(),
+        // Without a transaction nothing can conflict any more. A commit that runs notes later.
+        if open.is_empty()
+            && let Ok(mut written) = self.log.written.try_lock()
+        {
+            written.clear();
         }
     }
 }
 
-fn overlaps(reads: &[(KeyspaceId, ReadKeys)], written: &WrittenKeys) -> bool {
-    !written.is_empty()
-        && reads.iter().any(|(keyspace, keys)| {
-            let Some(rows) = written.get(keyspace) else {
-                return false;
-            };
-            match keys {
-                ReadKeys::One(key) => rows.contains(key),
-                ReadKeys::Range(start, end) => {
-                    let bounds = (start.as_ref(), end.as_ref());
-                    rows.range::<ByteView, _>(bounds).next().is_some()
-                }
-            }
-        })
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
@@ -539,7 +562,7 @@ mod tests {
             let transaction = Buffered::begin(&memory, open).unwrap();
             assert_eq!(transaction.get(&rows, b"key").unwrap(), None);
             let deadline = Instant::now() + Duration::from_secs(60);
-            while log.lock().commits.is_empty() {
+            while super::lock(&log.written).commits.is_empty() {
                 assert!(Instant::now() < deadline, "the commit was not noted");
                 std::thread::yield_now();
             }

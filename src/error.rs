@@ -7,7 +7,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 type Source = Arc<dyn std::error::Error + Send + Sync>;
 
-/// What went wrong. The README says which kinds prove that a commit did not happen.
+/// What went wrong. `CONTRACT.md` says which kinds prove that a commit did not happen.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum ErrorKind {
@@ -28,6 +28,8 @@ pub enum ErrorKind {
     Missing,
     /// The call breaks the contract, such as a keyspace of another database.
     Invalid,
+    /// The database was closed with [`crate::Database::close`].
+    Closed,
     Io,
 }
 
@@ -80,6 +82,7 @@ impl Error {
                     | ErrorKind::Refused
                     | ErrorKind::Missing
                     | ErrorKind::Invalid
+                    | ErrorKind::Closed
             )
     }
 
@@ -89,6 +92,10 @@ impl Error {
 
     pub(crate) fn refused() -> Self {
         Self::new(ErrorKind::Refused, "an earlier commit or sync failed")
+    }
+
+    pub(crate) fn closed() -> Self {
+        Self::new(ErrorKind::Closed, "a handle was used after the close")
     }
 
     pub(crate) fn read_only() -> Self {
@@ -119,6 +126,7 @@ impl std::fmt::Display for Error {
             ErrorKind::Mismatch => "folder holds another database",
             ErrorKind::Missing => "database or keyspace is missing",
             ErrorKind::Invalid => "invalid database call",
+            ErrorKind::Closed => "database is closed",
             ErrorKind::Io => "database input or output failed",
         };
         write!(f, "{label}: {}", self.0.source)

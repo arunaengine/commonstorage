@@ -162,7 +162,7 @@ pub fn torn_log_prefix(place: &Place) {
     assert!(shortest < COMMITS - 10);
 }
 
-fn newest_log(folder: &Path) -> PathBuf {
+pub fn newest_log(folder: &Path) -> PathBuf {
     let is_log = |path: &PathBuf| {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         name.ends_with(".jnl") || name.ends_with("-wal")
@@ -171,14 +171,14 @@ fn newest_log(folder: &Path) -> PathBuf {
 }
 
 /// Cuts the last `bytes` written bytes off a log.
-fn tear_log(path: &Path, bytes: usize) {
+pub fn tear_log(path: &Path, bytes: usize) {
     let mut log = std::fs::read(path).expect("readable log");
     log.truncate(written_bytes(&log).saturating_sub(bytes));
     std::fs::write(path, log).expect("writable log");
 }
 
 /// The length of a log without the unused zeros at its end.
-fn written_bytes(log: &[u8]) -> usize {
+pub fn written_bytes(log: &[u8]) -> usize {
     log.iter()
         .rposition(|byte| *byte != 0)
         .map_or(0, |last| last + 1)

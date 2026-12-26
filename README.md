@@ -1,225 +1,149 @@
 # commonstorage
 
-One small interface for an ordered key-value database, used by Irokle, Craqle and Aruna. A caller holds a `Database`,
-a `Keyspace`, a `Snapshot`, a `WriteBatch` or a `WriteTransaction` and never learns which database is behind it.
+`commonstorage` is a small Rust interface to embedded, ordered key-value stores.
+Use it to look up records by key, scan them in order and update several collections in one commit.
+Reads and writes work the same way on Fjall (a log-structured tree written in Rust), SQLite and
+an in-memory store for tests. Choose another tool if you need SQL over your own columns, several
+processes sharing one database folder or a database server on the network.
 
-| Feature | Database |
+## Saving and listing datasets
+
+Suppose you want to find a dataset by ID and list a group's datasets in order of creation.
+Keep two named collections of key-value pairs, each sorted by key. These are **keyspaces**.
+`datasets` stores titles by ID. `by_group` lists IDs by group and creation time.
+
+One transaction adds both entries. To list the titles for March, take a **snapshot** so both
+reads see the database at the same instant.
+
+```rust
+use commonstorage::{Database, Readable, Result};
+
+let db = Database::memory();
+let datasets = db.keyspace("datasets", Default::default())?;
+let by_group = db.keyspace("by_group", Default::default())?;
+
+let mut transaction = db.transaction()?;
+transaction.insert(&datasets, "d7", "Daily rainfall");
+transaction.insert(&by_group, "north/2026-03-12T09:00Z/d7", "d7");
+transaction.commit()?;
+
+let snapshot = db.snapshot();
+let march = snapshot.range(&by_group, "north/2026-03".."north/2026-04");
+let ids = march.map(|row| row.value()).collect::<Result<Vec<_>>>()?;
+let titles = snapshot.get_many(&datasets, &ids)?;
+assert_eq!(titles, [Some("Daily rainfall".into())]);
+# Ok::<(), commonstorage::Error>(())
+```
+
+To save the data on disk, enable `fjall`, import `commonstorage::DatabaseKind` and replace `Database::memory()`
+with `Database::open(DatabaseKind::Fjall, "data", Default::default())?`. For SQLite, enable `sqlite` and
+use `DatabaseKind::Sqlite`. Both take a folder path. The rest of the code stays the same.
+
+### Building an index
+
+The second keyspace is an index you maintain. Each key combines the group, creation time and ID.
+The ID distinguishes datasets created at the same time. If a dataset changes groups, remove the old index entry
+and insert the new one in the same transaction.
+
+Keys sort byte by byte, so all keys starting with `north/2026-03` fall in one range. For a `u64`
+timestamp, `seconds.to_be_bytes()` puts the most significant byte first. This big-endian encoding
+preserves numeric order.
+
+### Snapshots and conflicts
+
+Even if someone changes the title of `d7` between the range read and `get_many`, the snapshot still
+returns `Daily rainfall`. A transaction sees its starting snapshot plus its own writes.
+
+At commit time, commonstorage checks the keys and ranges your transaction read. If another commit
+wrote to any of them after you started, your writes fail with `ErrorKind::Conflict`.
+
+For example, if two transactions both check that `d8` is free and then insert it, only the first
+can commit. Retry in a fresh transaction, including the reads. If both had simply written `d8`,
+the last write would win.
+
+### Durability
+
+On Fjall and SQLite, the default `Durability::Buffer` hands writes to the operating system.
+They survive a program crash. If the power fails, you can lose recent writes. On
+[Fjall 3.1.13](https://github.com/arunaengine/commonstorage/blob/main/CONTRACT.md#known-faults-of-fjall-3113),
+a power failure during a flush can leave only part of a buffered commit across keyspaces.
+
+With `db.transaction()?.durability(Durability::SyncData)`, the commit waits until the data can
+survive a power failure. `SyncAll` also waits for all file metadata.
+
+## How the databases store your data
+
+**Fjall** gives each keyspace its own tree. Commits across trees go into Fjall's shared journal.
+
+**SQLite** gives each keyspace a table with `key` as its primary key and two more columns, `value`
+and `checksum`. The adapter uses SQLite transactions, write-ahead logging (WAL) and prepared statements
+for lookups and range scans on the primary key.
+
+The adapter first writes a commit to a `log` table, usually as one block. This table is separate
+from SQLite's WAL. Readers see the new rows from memory until the adapter moves them into their
+tables in batches, sorted by key. Deferring those table updates makes commits faster at the cost of
+writing more data to disk.
+
+SQL tools can show you the tables, but the title of `d7` is just a blob of bytes to SQLite.
+The adapter doesn't map your fields to columns, index them in SQL or join tables. That's the trade-off
+for one set of rules across both databases and copies you can compare row by row.
+
+## Choosing a database
+
+Start with Fjall. SQLite is a good fit when you want lower memory use and a single database file
+in a familiar format. It works best on NVMe storage and uses extra files while open.
+
+These measurements come from Aruna, a research data platform, on one machine with 14 threads.
+Each dataset took a few dozen rows in one or more commits. Results will vary with your workload.
+
+| Measurement | Fjall | SQLite |
+| --- | ---: | ---: |
+| New datasets per second | 1,500 | 1,000 |
+| Bytes written to disk per dataset | 19 KB | 120 KB |
+| Memory with 20,600 datasets | 842 MB | 656 MB |
+
+## Backups, copies and exports
+
+With `tools`, `backup::backup_database` writes a snapshot of a running database to a stream.
+You can also export JSON Lines or a standalone SQLite file. Both backups and exports let writers continue.
+
+To copy a closed Fjall database to a new SQLite folder, enable `tools`, `fjall` and `sqlite`.
+This example uses `tempfile` for both folders.
+
+```rust
+# #[cfg(all(feature = "tools", feature = "fjall", feature = "sqlite"))]
+# {
+use commonstorage::{Database, DatabaseKind, migrate::migrate_database};
+
+let root = tempfile::tempdir()?;
+let source = root.path().join("fjall");
+let target = root.path().join("sqlite");
+let db = Database::open(DatabaseKind::Fjall, &source, Default::default())?;
+db.keyspace("datasets", Default::default())?.insert("d7", "Daily rainfall")?;
+db.close()?;
+
+migrate_database(source, target, DatabaseKind::Sqlite, |_| Ok(()))?;
+# }
+# Ok::<(), commonstorage::Error>(())
+```
+
+`migrate_database` detects the source format and leaves the original in place. It reopens the copy,
+reads it row by row and compares each keyspace's row count and hash with the source before giving the
+copy its final name. If a crash leaves an `.unfinished-*` folder, see the
+[recovery instructions](https://github.com/arunaengine/commonstorage/blob/main/CONTRACT.md#errors-and-crashes).
+
+## Features and license
+
+The in-memory store is always available. Cargo enables no features by default.
+
+| Feature | Adds |
 | --- | --- |
-| always | rows in memory, for tests |
-| `fjall` | Fjall, a log-structured tree |
-| `sqlite` | SQLite, one file with a table per keyspace; its build needs a C compiler |
+| `fjall` | Fjall, the default `DatabaseKind` |
+| `sqlite` | Bundled SQLite, which needs a C compiler to build |
+| `tools` | Backups, copies and exports. SQLite exports also need `sqlite`. |
+| `test-hooks` | Simulated commit and sync failures for tests |
 
-`tests/contract` runs the same tests against every adapter. A new adapter is one module behind one feature, one arm
-in `src/engine.rs` and one line in that test suite.
+The crate requires Rust 1.97.1 or later. You can use it under either the MIT or Apache 2.0 license.
 
-The feature `tools` adds backups, copies between databases and exports for other programs, see [Tools](#tools).
-
-# Contract
-
-The words below bind every adapter. A caller may rely on them and on nothing else.
-
-## Keys, values and keyspaces
-
-- A key has 1 to 65,535 bytes. A value has up to 999,000,000 bytes. A commit with a row outside these limits fails
-  with `Invalid`.
-- Keys compare as unsigned bytes. A shorter key comes before a longer key it is a prefix of.
-- A keyspace has a name of 1 to 255 bytes. Keyspaces are created when first opened and share commits and snapshots.
-- A handle of another database is refused with `Invalid`.
-- A keyspace may be opened or created at any time and from any thread. A snapshot or transaction that is older than the
-  keyspace reads it as empty.
-
-## Folder and lock
-
-- A durable database lives in one folder. Opening creates the folder and its parents. The folder may hold other files,
-  which the database neither reads nor changes nor counts in `disk_bytes`. `DatabaseKind::owns_file` tells its own files
-  from others.
-- One folder is open at most once, also within one process. A second open fails with `Locked`.
-- A folder stays open until the last `Database`, `Keyspace`, batch, transaction and range of it is dropped. A `Snapshot`
-  may keep it open too.
-- A folder with the files of two databases is refused with `Mismatch`.
-- In the folder of a Fjall database every name must be UTF-8, and every name that ends in `.jnl` belongs to Fjall.
-- A database opened with `read_only` refuses every change with `Invalid`. It is never created: a folder without a
-  database fails with `Missing`. Opening it may still finish what a crash left, so its files can change while its rows
-  do not.
-
-## Reads
-
-- A `Snapshot` holds exactly the commits that were visible when it was opened, over all keyspaces. Later commits,
-  deletes and compactions never change it. It may be cloned and used by several threads. Opening one never waits for
-  a commit that is being written to disk.
-- A commit that has returned is part of every snapshot opened afterwards.
-- A range reads lazily, forwards and backwards, and both ends may be read in turn. Every row comes at most once.
-  An empty or inverted range has no rows. After an error a caller must stop: what the range returns then is not
-  complete.
-- A range keeps its state alive by itself. The snapshot and the transaction it came from may be dropped.
-- A read or range on a `Keyspace` sees at least every commit that was visible when it began. It may also see rows of
-  commits that become visible later, one by one. Rows that must fit together are read from one snapshot. In a database
-  opened with `transactions(false)` the rows of one commit appear in the order they were written, and a key that one
-  commit writes twice can be missing to such a read for a moment.
-- Values are not copied on the way to the caller when the database can lend them.
-
-## Commits
-
-- A `WriteBatch` or `WriteTransaction` changes all its rows in all its keyspaces, or none. Within one commit the last
-  write to a key wins.
-- A commit names its `Durability`. Readers see it as a whole, and only after it reached that durability.
-- Commits have one order. Each visible commit raises `sequence` by at least one. Upkeep may raise it too, so only an
-  unchanged number says something: nothing was committed. After a reopen it is not below the number of any commit whose
-  rows are still there.
-- `clear` removes every row of a keyspace at once and takes its place in the order of commits with `Buffer`. Snapshots
-  and transactions opened before keep the rows. No transaction conflicts with it. A power loss before the next sync may
-  leave a part of the rows, so clear only what can be built again.
-- `compact`, `flush`, `release_journal` and `trim_journal` change no row and may run at any time. No transaction
-  conflicts with them. `compact` works on at least the one keyspace.
-- `disk_bytes`, `journal_bytes` and `buffer_bytes` are cheap enough to be asked before every commit. The first two may
-  wait for a commit that is being written to disk.
-
-## Transactions
-
-- A transaction reads the snapshot it began with and its own writes.
-- A commit fails with `Conflict` if a key it read, or any key inside a range it asked for, was written by a commit
-  that became visible after the transaction began. A range counts as a whole, also the part that was not read. Asking
-  for a size or for an own write counts as a read.
-- A write without a read never conflicts; the later commit wins. Transactions that write are therefore serializable in
-  the order of their commits. `clear` is outside of this: a transaction that began before may still commit what it
-  worked out from the removed rows, so a caller keeps both apart itself.
-- A transaction without writes always commits.
-- Batches count as writes in this check. A database opened with `transactions(false)` skips the bookkeeping and
-  refuses to start a transaction.
-- An open transaction holds back no other writer. Neither starting one nor starting a batch waits for a commit that is
-  being written to disk.
-- Several threads may read in one transaction at the same time. It ends without a change when its last handle drops.
-
-## Durability
-
-| Value | A finished commit survives |
-| --- | --- |
-| `Buffer` | a crash of the process |
-| `SyncData` | also a power loss |
-| `SyncAll` | also a power loss, with all file metadata written |
-
-- After a power loss the database holds all commits up to some point of their order and none after it, or opening it
-  fails with `Damaged`. No commit is ever there in part. `clear` is the one exception.
-- Commits with `SyncData` or `SyncAll` that wait at the same time share one sync as far as the database allows, and
-  nobody waits for more to come. Each keeps its own outcome: the conflict of one leaves the others alone, and a sync that
-  fails is reported to all that shared it. Commits with `Buffer` do not join them.
-- `Database::sync` brings every commit that was visible when it was called to the given durability. Callers that wait
-  at the same time for the same durability share one sync, and a sync that has nothing to do is skipped. A sync to `Buffer` always asks the
-  database, so it tells whether writes are possible. It may wait for a sync that is running.
-- A `Buffer` commit may already be on disk when it returns, or at any time later. Files that its rows refer to must be
-  synced before it.
-
-## Errors
-
-| Kind | Meaning | A commit with this error |
-| --- | --- | --- |
-| `Locked` | another process or connection holds the database | changed nothing |
-| `Conflict` | see above | changed nothing |
-| `Refused` | an earlier commit, sync or background work failed | changed nothing |
-| `Missing` | the database or keyspace does not exist | changed nothing |
-| `Invalid` | the call breaks this contract | changed nothing |
-| `Damaged` | stored bytes failed a check | unknown |
-| `OutOfSpace` | the disk is full | unknown |
-| `Io` | any other input or output failure | unknown |
-| `Unsupported` | the files have a format this version cannot open | only when opening |
-| `Mismatch` | the folder holds another database | only when opening |
-
-- An adapter that knows that a failed commit changed nothing says so, whatever the kind. `Error::is_unapplied` tells it.
-- "Unknown" means that the commit may be there after the database is reopened, as a whole or not at all.
-- After a commit or sync with an unknown outcome the database refuses every later write with `Refused` until it is
-  reopened. Reads go on. `Database::is_refused` tells it without a write. Upkeep that a
-  caller asked for refuses nothing by itself when it fails.
-
-## Known faults of Fjall 3.1.13
-
-The adapter works around what it can. These cases remain:
-
-- A row that is written with `Buffer` while its keyspace is flushed can reach the disk before the log. After a power loss
-  in this moment a commit over several keyspaces may be there in part. Commits with `SyncData` or `SyncAll` are safe.
-- If the disk fails while a database is opened that was cleared shortly before it closed, the cleared rows can come back.
-- A database with more than 1,000 keyspaces can hang when it is opened.
-- If about 1,000 commits go over the buffer limit of a keyspace during one long flush, Fjall's threads can end up waiting
-  for each other, and no write ends any more. The adapter asks for at least four threads, so that this is unlikely.
-- Fjall keeps all versions of a key in one table. If a key is replaced so often with very large values while a snapshot is
-  open that they take about 100 GiB, Fjall may merge that table no more, and commits to the keyspace can wait forever.
-- A merge that would write more than 4 GiB of index into one table panics, in a thread of Fjall or in one that commits.
-  Fjall takes no more writes then, and the merge can come back after the database is reopened. That takes several hundred
-  thousand keys of about 8 KiB that compress well, with small values.
-
-## Hints
-
-`OpenOptions` and `KeyspaceOptions` carry sizes, access patterns and compression. A database may ignore each of them,
-and none ever changes a result. A stored keyspace keeps the options it was created with. `Database::strengths` says
-what a database is good at, so that a caller can choose a strategy without asking for its name.
-
-# Tools
-
-The feature `tools` adds the modules `backup`, `migrate`, `export` and `staging`. They use only the interface above, so
-they work with every adapter and from each to each.
-
-| Call | What it does |
-| --- | --- |
-| `backup::backup_database` | writes one snapshot of an open database to a stream |
-| `backup::restore_database` | restores a backup into a new folder, as any kind of database |
-| `backup::restore_rows` | restores a backup into an open database without rows |
-| `backup::BackupWriter`, `backup::BackupReader` | write and read a backup of several databases, or of a folder with its files |
-| `backup::consistent_snapshots` | opens snapshots of several databases that show one instant |
-| `backup::RowWriter` | writes many rows in batches of bounded size |
-| `migrate::migrate_database` | copies a closed database into a new folder, as any kind of database |
-| `migrate::copy_database`, `copy_rows`, `count_rows`, `check_rows` | its steps, for a program that moves several databases together |
-| `export::export_sqlite` | writes an open database as one SQLite file; needs the feature `sqlite` too |
-| `export::export_lines`, `write_lines` | write an open database as JSON Lines to a file or a stream |
-| `staging::Staging` | builds a folder beside its place and moves it there once it is complete |
-
-## What is locked
-
-- `migrate_database` opens its source with `read_only` and holds it until the end. A source in use fails with `Locked`,
-  and nobody can open it meanwhile. Its rows stay as they are. Other files in its folder are not copied.
-- `backup_database` and the exports take a `Database` that is open already. They read one snapshot and hold back no
-  writer. Until they end, the database keeps the old rows and logs that the snapshot needs, so a busy one grows.
-
-## What is kept and verified
-
-- Both ways keep every keyspace, also an empty one, and every row. A copy also keeps the sequence: that of the target is
-  not below that of the source, unless the source holds no rows. A backup holds no sequence, so a restored database counts from its own start.
-- Neither keeps the options of a keyspace. `copy_database` and `migrate_database` let the caller create keyspaces with
-  options first, and `restore_rows` takes a database that has them.
-- A backup ends with the number of its keyspaces and rows and a BLAKE3 checksum over all names, keys and values. A backup
-  that was cut, changed or extended is refused. Only the time in its header is not covered. A restore does not read the
-  written rows again.
-- A copy is closed, opened again and read in full. The number of rows and the hash of each keyspace must be those of the
-  source, or it fails with `Damaged`.
-- Version 1 of the backup format does not change, so old backups stay readable.
-- `BackupReader::tree` puts files only below the folder it is given, which must be new or empty. It refuses absolute paths, `..`, on Windows also
-  names of drives and streams, and a file that exists. `BackupWriter::tree` refuses links below the folder it reads. A
-  link that is given as this folder is followed.
-
-## What an export holds
-
-- The stored bytes of every key and value. This crate does not know what they mean, so numbers and records of a program
-  stay in its own encoding. `keyspaces` limits an export to the names a caller chooses.
-- `export_sqlite` gives one file without others beside it. It has a table for each keyspace with the columns `key`,
-  `value` and `checksum`, and the table `keyspaces` with the name that belongs to each table. Any SQLite program opens
-  it. Its rows were compared like those of a copy.
-- That file is a complete database: put it into an empty folder as `database.sqlite`, and open the folder or give it to
-  `migrate_database`. It keeps empty keyspaces and the sequence. Rows that another program changes in it have no valid
-  checksum any more.
-- `export_lines` and `write_lines` give one JSON object per line. `{"keyspace":"name"}` begins a keyspace. A row has
-  `keyspace`, `key` and `value` in lowercase hex, and `key_text` or `value_text` when the bytes are UTF-8 without control
-  characters. There is no way back from lines.
-- An export holds every secret that the rows hold. On Unix the file is readable for its owner only. On Windows it has the
-  rights of its folder.
-
-## What an error or a crash leaves behind
-
-- Restores, moves and exports to a path need a target that does not exist in a folder that does. They build it in a folder
-  `.unfinished-*` beside the target and sync it. Only then it gets the name of the target, and it replaces nothing. An
-  error removes the unfinished folder. If that fails too, it stays.
-- On Unix only its owner may enter the unfinished folder. On Windows it has the rights of the folder around it.
-- After a crash the unfinished folder may stay as well. Delete it. A target that exists is complete; without one start again.
-- If only the sync after the renaming fails, the call reports it although the target is there and complete. Windows has no
-  such sync, so a power loss right after success may still take the name of the target.
-- A file system that cannot refuse to replace a name, such as NFS, may replace an empty folder that appears under the name
-  of the target in the last moment.
-- `restore_rows`, `copy_rows` and `copy_database` write where the caller tells them. After an error the rows there are of
-  no use.
+The [storage contract](https://github.com/arunaengine/commonstorage/blob/main/CONTRACT.md#contents) lists
+the guarantees for each operation and [which errors mean a commit changed nothing](https://github.com/arunaengine/commonstorage/blob/main/CONTRACT.md#errors).

@@ -4,8 +4,8 @@
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use crate::config::{DatabaseKind, Durability, KeyspaceOptions, OpenOptions, Strengths};
 use crate::engine::{
@@ -39,6 +39,10 @@ pub(crate) struct Shared {
     transactions: bool,
     /// Latched by the first commit or sync with an unknown outcome.
     refused: AtomicBool,
+    /// Set once no commit runs any more, and before anything is closed.
+    closed: AtomicBool,
+    /// What the first close returned.
+    ending: OnceLock<Result<()>>,
     data_syncs: SyncGate,
     full_syncs: SyncGate,
     /// Durable commits and syncs that ran.
@@ -53,6 +57,8 @@ pub(crate) struct Shared {
 pub enum Failure {
     BeforeChange,
     AfterChange,
+    /// The database itself knows that nothing changed.
+    Unapplied,
     /// The thread that runs the change panics before it.
     Panic,
 }
@@ -128,6 +134,8 @@ impl Database {
             read_only: options.read_only,
             transactions: options.transactions,
             refused: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            ending: OnceLock::new(),
             data_syncs: SyncGate::default(),
             full_syncs: SyncGate::default(),
             sync_count: AtomicU64::new(0),
@@ -160,6 +168,7 @@ impl Database {
             let message = "a keyspace name has 1 to 255 bytes";
             return Err(Error::new(ErrorKind::Invalid, message));
         }
+        self.0.check_open()?;
         if (self.0.read_only || self.is_refused()) && !self.keyspace_exists(name)? {
             self.0.check_refused()?;
         }
@@ -179,11 +188,13 @@ impl Database {
     }
 
     pub fn keyspace_exists(&self, name: &str) -> Result<bool> {
+        self.0.check_open()?;
         each_engine!(AnyEngine, &self.0.engine, engine => engine.has_keyspace(name))
     }
 
     /// The names of all keyspaces in byte order.
     pub fn keyspace_names(&self) -> Result<Vec<String>> {
+        self.0.check_open()?;
         let mut names = each_engine!(AnyEngine, &self.0.engine, engine => engine.keyspace_names())?;
         names.sort_unstable();
         Ok(names)
@@ -192,10 +203,7 @@ impl Database {
     /// The state of the last visible commit over all keyspaces. A snapshot that could not be
     /// opened reports the reason on every read.
     pub fn snapshot(&self) -> Snapshot {
-        let inner = map_engine!(
-            AnyEngine => AnySnapshot, &self.0.engine, engine => engine.snapshot()
-        );
-        Snapshot::new(self.0.id, inner)
+        self.0.snapshot()
     }
 
     /// A number that rises with every visible commit. While it equals [`Snapshot::sequence`] of a
@@ -226,11 +234,49 @@ impl Database {
         self.0.begin()
     }
 
+    /// Commits `members` as one commit, checked in their order as if each committed after the one
+    /// before. `prepare` gets each with its place and the state it commits on, may add writes and
+    /// may refuse it. Other commits wait meanwhile, so `prepare` must not run one itself.
+    pub fn commit_joined(
+        &self,
+        members: Vec<WriteTransaction>,
+        durability: Durability,
+        mut prepare: impl FnMut(usize, &WriteTransaction, &mut WriteTransaction) -> Result<()>,
+    ) -> Vec<Result<()>> {
+        self.0.hold_commits(|| {
+            let mut joined = match self.transaction() {
+                Ok(joined) => joined.durability(durability),
+                Err(error) => return vec![Err(error.unapplied()); members.len()],
+            };
+            let accept = |(place, mut member): (usize, WriteTransaction)| {
+                member.check_joined(&joined)?;
+                prepare(place, &joined, &mut member).map_err(Error::unapplied)?;
+                // It may have read and written more.
+                member.check_joined(&joined)?;
+                joined.append(member);
+                Ok(())
+            };
+            let mut answers: Vec<_> = members.into_iter().enumerate().map(accept).collect();
+            let outcome = joined.commit_joined();
+            for answer in answers.iter_mut().filter(|answer| answer.is_ok()) {
+                answer.clone_from(&outcome);
+            }
+            answers
+        })
+    }
+
     /// Brings every visible commit to at least `durability`. Callers that wait together share
     /// one sync, and one without anything to do is skipped. `Buffer` always asks the database,
     /// may wait for a running sync, and fails if writes are refused.
     pub fn sync(&self, durability: Durability) -> Result<()> {
         self.0.sync(durability)
+    }
+
+    /// Ends the database for all its handles and frees its folder, whoever still has one. A running
+    /// commit or read is finished before, and what was committed is synced. Later calls and those
+    /// that wait fail with [`ErrorKind::Closed`]. Another close returns the same as the first.
+    pub fn close(&self) -> Result<()> {
+        self.0.close()
     }
 
     /// How often this database made commits durable since it was opened, for tests and reports.
@@ -246,11 +292,13 @@ impl Database {
     /// Bytes of the files with rows and of the write log, about what the database takes on disk.
     /// Files that only an open snapshot still needs may be missing.
     pub fn disk_bytes(&self) -> Result<u64> {
+        self.0.check_open()?;
         each_engine!(AnyEngine, &self.0.engine, engine => engine.disk_bytes())
     }
 
     /// Bytes of the write log.
     pub fn journal_bytes(&self) -> Result<u64> {
+        self.0.check_open()?;
         each_engine!(AnyEngine, &self.0.engine, engine => engine.journal_bytes())
     }
 
@@ -281,10 +329,7 @@ impl Database {
     /// Runs `work` while no commit runs and all of them wait.
     #[cfg(feature = "test-hooks")]
     pub fn hold_commits<T>(&self, work: impl FnOnce() -> T) -> T {
-        each_engine!(AnyEngine, &self.0.engine, engine => {
-            let _lead = crate::buffered::Applier::log(engine).lead();
-            work()
-        })
+        self.0.hold_commits(work)
     }
 
     /// Commits that wait for another one now.
@@ -317,6 +362,14 @@ impl Shared {
             _ => std::mem::forget(unknown),
         }
         result
+    }
+
+    /// Runs `work` while no commit runs and all of them wait.
+    fn hold_commits<T>(&self, work: impl FnOnce() -> T) -> T {
+        each_engine!(AnyEngine, &self.engine, engine => {
+            let _lead = crate::buffered::Applier::log(engine).lead();
+            work()
+        })
     }
 
     /// Runs upkeep that changes no row, so that its failure leaves writes possible. Only the
@@ -366,7 +419,33 @@ impl Shared {
         Ok(sequence)
     }
 
+    fn close(&self) -> Result<()> {
+        let end = || {
+            each_engine!(AnyEngine, &self.engine, engine => {
+                // A running commit needs the database until its end. Those that wait behind this
+                // caller find the note.
+                let _lead = crate::buffered::Applier::log(engine).lead();
+                self.closed.store(true, Ordering::SeqCst);
+                let refused = self.refused.load(Ordering::Acquire);
+                let ended = engine.close();
+                // A sync proves nothing after a change with an unknown outcome.
+                if refused { Err(Error::refused()) } else { ended }
+            })
+        };
+        self.ending.get_or_init(end).clone()
+    }
+
+    /// Fails once the database is being closed.
+    #[inline]
+    pub(crate) fn check_open(&self) -> Result<()> {
+        match self.closed.load(Ordering::Acquire) {
+            true => Err(Error::closed()),
+            false => Ok(()),
+        }
+    }
+
     pub(crate) fn check_refused(&self) -> Result<()> {
+        self.check_open()?;
         if self.read_only {
             return Err(Error::read_only());
         }
@@ -378,6 +457,7 @@ impl Shared {
 
     fn is_refused(&self) -> bool {
         self.refused.load(Ordering::Acquire)
+            || self.closed.load(Ordering::Acquire)
             || each_engine!(AnyEngine, &self.engine, engine => engine.is_refused())
     }
 
@@ -392,12 +472,20 @@ impl Shared {
         match next {
             None => change(),
             Some((Failure::BeforeChange, error)) => Err(error),
+            Some((Failure::Unapplied, error)) => Err(error.unapplied()),
             Some((Failure::AfterChange, error)) => change().and(Err(error)),
             Some((Failure::Panic, error)) => panic!("{error}"),
         }
     }
 
+    pub(crate) fn snapshot(&self) -> Snapshot {
+        let open =
+            || map_engine!(AnyEngine => AnySnapshot, &self.engine, engine => engine.snapshot());
+        Snapshot::new(self.id, self.check_open().and_then(|()| open()))
+    }
+
     pub(crate) fn begin(self: &Arc<Self>) -> Result<WriteTransaction> {
+        self.check_open()?;
         if !self.transactions {
             let message = "the database was opened without transactions";
             return Err(Error::new(ErrorKind::Invalid, message));
@@ -412,11 +500,13 @@ impl Shared {
     }
 
     pub(crate) fn batch(self: &Arc<Self>) -> WriteBatch {
-        let writes = map_engine!(AnyEngine => AnyBatch, &self.engine, engine => engine.batch());
+        let open = || map_engine!(AnyEngine => AnyBatch, &self.engine, engine => engine.batch());
+        let writes = self.check_open().and_then(|()| open());
         WriteBatch::new(Arc::clone(self), self.note_refusal(writes))
     }
 
     fn sequence(&self) -> Result<u64> {
+        self.check_open()?;
         each_engine!(AnyEngine, &self.engine, engine => engine.sequence())
     }
 

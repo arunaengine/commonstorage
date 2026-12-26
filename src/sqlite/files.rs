@@ -13,17 +13,21 @@ use rusqlite::{Connection, OpenFlags};
 use crate::config::SQLITE_FILE;
 use crate::error::{Error, ErrorKind, Result};
 use crate::sqlite::errors::named_error;
+use crate::sqlite::journal::PAGE_BYTES;
 
 const LOG_FILE: &str = "database.sqlite-wal";
 const JOURNAL_FILE: &str = "database.sqlite-journal";
 const NEW_FILE: &str = "database.sqlite.new";
 const LOCK_FILE: &str = "lock";
 const LOCK_TRIES: usize = 3;
+/// Prepared statements that a reader keeps. Each keyspace has several, and preparing one again
+/// takes longer than most reads.
+const READER_STATEMENTS: usize = 512;
 const LOCK_PAUSE: Duration = Duration::from_millis(100);
 /// "CSTO" in the file header shows whose file it is.
 const APPLICATION_ID: i32 = 0x4353_544F;
 /// Number of the stored layout. A file with a higher one is not opened.
-const LAYOUT: i32 = 1;
+const LAYOUT: i32 = 2;
 /// The write log is turned on last, so that the new file never needs one beside it.
 const SCHEMA: &str = "
 PRAGMA page_size=4096;
@@ -36,10 +40,18 @@ CREATE TABLE keyspaces(
   name TEXT NOT NULL UNIQUE,
   table_name TEXT NOT NULL,
   small_rows INTEGER NOT NULL);
+CREATE TABLE log(id INTEGER PRIMARY KEY, sequence INTEGER NOT NULL, rows BLOB NOT NULL);
 PRAGMA application_id=1129534543;
-PRAGMA user_version=1;
+PRAGMA user_version=2;
 COMMIT;
 PRAGMA journal_mode=WAL;";
+/// Brings a file of the first layout to the present one, which has blocks of rows.
+const FIRST_LAYOUT: i32 = 1;
+const ADD_BLOCKS: &str = "
+BEGIN IMMEDIATE;
+CREATE TABLE log(id INTEGER PRIMARY KEY, sequence INTEGER NOT NULL, rows BLOB NOT NULL);
+PRAGMA user_version=2;
+COMMIT;";
 /// On Unix no other process may open the file meanwhile, and the index of the log stays in
 /// memory. Windows has no such mode, so there only the lock file protects.
 const FILE_SYSTEM: &str = if cfg!(windows) {
@@ -156,7 +168,7 @@ impl Files {
         let connection = open_file(&self.database, OpenFlags::empty())?;
         let (cache_bytes, statements, patience) = match role {
             Role::Writer { cache_bytes } => (cache_bytes, 256, Duration::from_secs(5)),
-            Role::Reader => (2 << 20, 64, Duration::from_secs(5)),
+            Role::Reader => (2 << 20, READER_STATEMENTS, Duration::from_secs(5)),
             Role::Copier => (2 << 20, 8, Duration::from_millis(100)),
         };
         connection.set_prepared_statement_cache_capacity(statements);
@@ -182,6 +194,13 @@ impl Files {
         };
         set_up().map_err(named_error)?;
         Ok(connection)
+    }
+
+    /// Opens the database file beside SQLite, before any connection. This process loses the locks
+    /// that SQLite holds when it is closed, so it has to outlive all connections.
+    pub(crate) fn open_rows(&self) -> Result<File> {
+        let file = File::options().read(true).write(true).open(&self.database);
+        Ok(file?)
     }
 
     /// Opens the log beside SQLite, which holds no lock on it. The log exists once the writer
@@ -217,13 +236,18 @@ fn check_identity(connection: &Connection) -> Result<()> {
         return Err(Error::new(ErrorKind::Damaged, message));
     }
     let layout = number("user_version")?;
-    if layout != LAYOUT {
+    if layout != LAYOUT && layout != FIRST_LAYOUT {
         let kind = match layout > LAYOUT {
             true => ErrorKind::Unsupported,
             false => ErrorKind::Damaged,
         };
         let message = format!("the file has the layout {layout}, not {LAYOUT}");
         return Err(Error::new(kind, message));
+    }
+    let page = number("page_size")?;
+    if page != PAGE_BYTES as i32 {
+        let message = format!("the file has pages of {page} bytes, not {PAGE_BYTES}");
+        return Err(Error::new(ErrorKind::Unsupported, message));
     }
     if connection.is_readonly("main").map_err(named_error)? {
         let message = "a newer SQLite wrote the file, and this one can only read it";
@@ -236,6 +260,9 @@ fn check_identity(connection: &Connection) -> Result<()> {
     if mode != "wal" {
         let message = format!("the file cannot use a write log, only {mode}");
         return Err(Error::new(ErrorKind::Unsupported, message));
+    }
+    if layout == FIRST_LAYOUT {
+        connection.execute_batch(ADD_BLOCKS).map_err(named_error)?;
     }
     Ok(())
 }

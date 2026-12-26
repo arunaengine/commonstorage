@@ -2,6 +2,8 @@
 //! Measures long writes and the tools on a million rows, on each database. Words on the command
 //! line choose cases, such as `backup` or `sqlite`. `ROUNDS` sets the rounds.
 
+#![recursion_limit = "256"]
+
 use std::path::Path;
 use std::time::Instant;
 

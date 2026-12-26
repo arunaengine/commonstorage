@@ -3,6 +3,8 @@
 //! work through this crate. Words on the command line choose cases, such as `sync` or `x16`.
 //! `ROUNDS` sets the rounds, and `SIDES=crate` leaves the plain databases out.
 
+#![recursion_limit = "256"]
+
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Barrier, Mutex};

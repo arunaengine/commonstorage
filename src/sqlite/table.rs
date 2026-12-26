@@ -7,14 +7,14 @@ use std::sync::Arc;
 
 use byteview::ByteView;
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, Row};
+use rusqlite::{Connection, Row, Statement};
 use xxhash_rust::xxh3::{Xxh3Default, xxh3_64};
 
-use crate::buffered::{KeyspaceId, Write};
+use crate::changes::KeyspaceId;
 use crate::engine::{KeyBounds, Reader, Table};
 use crate::error::{Error, ErrorKind, Result};
 use crate::paged::{Page, PageSource, PagedRows, PagedValue, Pair};
-use crate::read::Rows;
+use crate::read::{Rows, value_size};
 use crate::sqlite::State;
 use crate::sqlite::errors::named_error;
 use crate::sqlite::pool::SqliteSnapshot;
@@ -141,6 +141,24 @@ impl TableInfo {
 
     pub(crate) fn get(&self, connection: &Connection, key: &[u8]) -> Result<Option<ByteView>> {
         let mut statement = connection.prepare_cached(&self.get).map_err(named_error)?;
+        self.fetch(&mut statement, key)
+    }
+
+    /// Reads the keys at `places` into the same places of `values`.
+    fn get_many(
+        &self,
+        connection: &Connection,
+        (keys, places): (&[&[u8]], &[usize]),
+        values: &mut [Option<ByteView>],
+    ) -> Result<()> {
+        let mut statement = connection.prepare_cached(&self.get).map_err(named_error)?;
+        for place in places {
+            values[*place] = self.fetch(&mut statement, keys[*place])?;
+        }
+        Ok(())
+    }
+
+    fn fetch(&self, statement: &mut Statement<'_>, key: &[u8]) -> Result<Option<ByteView>> {
         let mut rows = statement.query((key,)).map_err(named_error)?;
         let Some(row) = rows.next().map_err(named_error)? else {
             return Ok(None);
@@ -219,11 +237,15 @@ impl TableInfo {
         Ok((key.into(), PagedValue::Read(value.into())))
     }
 
-    /// Applies the writes of one commit to this table, in the order of their keys.
-    pub(crate) fn write(&self, connection: &Connection, rows: &[Write]) -> Result<()> {
+    /// Writes rows into this table, best in the order of their keys. `None` removes one.
+    pub(crate) fn write<'a>(
+        &self,
+        connection: &Connection,
+        rows: impl Iterator<Item = (&'a ByteView, &'a Option<ByteView>)>,
+    ) -> Result<()> {
         // Each is found once, and only if a row needs it.
         let (mut put, mut remove) = (None, None);
-        for Write { key, value, .. } in rows {
+        for (key, value) in rows {
             let (statement, sql) = match value {
                 Some(_) => (&mut put, &self.put),
                 None => (&mut remove, &self.remove),
@@ -313,18 +335,15 @@ impl Table for SqliteTable {
     }
 
     fn get(&self, key: &[u8]) -> Result<Option<ByteView>> {
-        let read = |connection: &Connection| self.info.get(connection, key);
-        (self.state.pool).read(&self.state.journal.numbers, read)
+        Reader::get(&self.state.snapshot()?, self, key)
     }
 
     fn contains_key(&self, key: &[u8]) -> Result<bool> {
-        let read = |connection: &Connection| self.info.contains(connection, key);
-        (self.state.pool).read(&self.state.journal.numbers, read)
+        Reader::contains_key(&self.state.snapshot()?, self, key)
     }
 
     fn size_of(&self, key: &[u8]) -> Result<Option<u32>> {
-        let read = |connection: &Connection| self.info.size(connection, key);
-        (self.state.pool).read(&self.state.journal.numbers, read)
+        Reader::size_of(&self.state.snapshot()?, self, key)
     }
 
     fn range(&self, bounds: KeyBounds<'_>) -> Rows {
@@ -343,14 +362,16 @@ impl Table for SqliteTable {
         Ok(())
     }
 
-    /// One step for the whole file, since SQLite has none for a table.
+    /// One step for the whole file, since SQLite has none for a table. Removed rows leave it with
+    /// their blocks.
     fn compact(&self) -> Result<()> {
+        self.state.journal.settle()?;
         self.state.journal.vacuum()?;
         self.release_journal()
     }
 
     fn release_journal(&self) -> Result<()> {
-        self.state.journal.copy().map(drop)
+        self.state.journal.copy()
     }
 
     /// Unknown, since only reading all pages would tell it.
@@ -369,18 +390,44 @@ impl Reader<SqliteTable> for SqliteSnapshot {
     }
 
     fn get(&self, keyspace: &SqliteTable, key: &[u8]) -> Result<Option<ByteView>> {
+        self.get_row(&keyspace.info, key)
+    }
+
+    /// One turn on the connection serves all keys. Neighbours come one after another, since they
+    /// share most pages.
+    fn get_many(&self, keyspace: &SqliteTable, keys: &[&[u8]]) -> Result<Vec<Option<ByteView>>> {
         let table = &keyspace.info;
-        self.read_table(table, None, |connection| table.get(connection, key))
+        let mut places = Vec::with_capacity(keys.len());
+        let mut values: Vec<_> = (keys.iter().enumerate())
+            .map(|(place, key)| {
+                let found = self.view.find(table.id, key);
+                if found.is_none() {
+                    places.push(place);
+                }
+                found.flatten()
+            })
+            .collect();
+        places.sort_unstable_by_key(|place| keys[*place]);
+        self.read_table(table, (), |connection| {
+            table.get_many(connection, (keys, &places), &mut values)
+        })?;
+        Ok(values)
     }
 
     fn contains_key(&self, keyspace: &SqliteTable, key: &[u8]) -> Result<bool> {
         let table = &keyspace.info;
-        self.read_table(table, false, |connection| table.contains(connection, key))
+        match self.view.find(table.id, key) {
+            Some(value) => Ok(value.is_some()),
+            None => self.read_table(table, false, |connection| table.contains(connection, key)),
+        }
     }
 
     fn size_of(&self, keyspace: &SqliteTable, key: &[u8]) -> Result<Option<u32>> {
         let table = &keyspace.info;
-        self.read_table(table, None, |connection| table.size(connection, key))
+        match self.view.find(table.id, key) {
+            Some(value) => Ok(value.map(|value| value_size(&value))),
+            None => self.read_table(table, None, |connection| table.size(connection, key)),
+        }
     }
 
     fn range(&self, keyspace: &SqliteTable, bounds: KeyBounds<'_>) -> Rows {
@@ -392,6 +439,15 @@ impl Reader<SqliteTable> for SqliteSnapshot {
     }
 }
 
+impl SqliteSnapshot {
+    fn get_row(&self, table: &TableInfo, key: &[u8]) -> Result<Option<ByteView>> {
+        match self.view.find(table.id, key) {
+            Some(value) => Ok(value),
+            None => self.read_table(table, None, |connection| table.get(connection, key)),
+        }
+    }
+}
+
 /// A keyspace of a snapshot as a source of pages.
 struct TableRows {
     snapshot: SqliteSnapshot,
@@ -400,14 +456,16 @@ struct TableRows {
 
 impl PageSource for TableRows {
     fn page(&self, bounds: KeyBounds<'_>, reverse: bool, limit: usize) -> Result<Page> {
+        let (snapshot, table) = (&self.snapshot, &self.table);
         let absent = Page::of(Vec::new(), limit);
-        (self.snapshot).read_table(&self.table, absent, |connection| {
-            self.table.page(connection, bounds, reverse, limit)
-        })
+        let page = snapshot.read_table(table, absent, |connection| {
+            table.page(connection, bounds, reverse, limit)
+        })?;
+        let part = (bounds, reverse, limit);
+        Ok(snapshot.view.complete(table.id, page, part))
     }
 
     fn value(&self, key: &[u8]) -> Result<Option<ByteView>> {
-        let read = |connection: &Connection| self.table.get(connection, key);
-        self.snapshot.read_table(&self.table, None, read)
+        self.snapshot.get_row(&self.table, key)
     }
 }

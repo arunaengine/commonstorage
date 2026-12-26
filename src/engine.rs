@@ -5,7 +5,7 @@ use std::ops::Bound;
 
 use byteview::ByteView;
 
-use crate::buffered::KeyspaceId;
+use crate::changes::KeyspaceId;
 use crate::config::{Durability, KeyspaceOptions, Strengths};
 use crate::database::Shared;
 use crate::error::Result;
@@ -34,6 +34,9 @@ pub(crate) trait Engine: Clone + Send + Sync + 'static {
     fn batch(&self) -> Result<Self::Batch>;
     fn transaction(&self) -> Result<Self::Transaction>;
     fn sync(&self, durability: Durability) -> Result<()>;
+    /// Syncs what was committed and ends the database for all its handles, also when the sync
+    /// fails. The caller has the lead. Whoever comes later gets an error.
+    fn close(&self) -> Result<()>;
     /// Whether the database has refused writes by itself, as far as it tells without a call.
     fn is_refused(&self) -> bool {
         false
@@ -112,18 +115,27 @@ macro_rules! each_engine {
     };
 }
 
-/// Like `each_engine` for a handle and a keyspace, which must be of one adapter.
-macro_rules! with_keyspace {
-    ($kind:ident, $value:expr, $keyspace:expr, ($engine:ident, $table:ident) => $body:expr, $other:expr) => {
-        match ($value, $keyspace) {
-            ($kind::Memory($engine), AnyKeyspace::Memory($table)) => $body,
+/// Like `each_engine` for two handles, which must be of one adapter.
+macro_rules! with_pair {
+    (($kind:ident, $value:expr), ($second:ident, $pair:expr), ($engine:ident, $part:ident) => $body:expr, $other:expr) => {
+        match ($value, $pair) {
+            ($kind::Memory($engine), $second::Memory($part)) => $body,
             #[cfg(feature = "fjall")]
-            ($kind::Fjall($engine), AnyKeyspace::Fjall($table)) => $body,
+            ($kind::Fjall($engine), $second::Fjall($part)) => $body,
             #[cfg(feature = "sqlite")]
-            ($kind::Sqlite($engine), AnyKeyspace::Sqlite($table)) => $body,
+            ($kind::Sqlite($engine), $second::Sqlite($part)) => $body,
             #[allow(unreachable_patterns)]
             _ => $other,
         }
+    };
+}
+
+/// Like `each_engine` for a handle and a keyspace, which must be of one adapter.
+macro_rules! with_keyspace {
+    ($kind:ident, $value:expr, $keyspace:expr, $names:tt => $body:expr, $other:expr) => {
+        $crate::engine::with_pair!(
+            ($kind, $value), (AnyKeyspace, $keyspace), $names => $body, $other
+        )
     };
 }
 
@@ -140,7 +152,7 @@ macro_rules! map_engine {
     };
 }
 
-pub(crate) use {each_engine, map_engine, with_keyspace};
+pub(crate) use {each_engine, map_engine, with_keyspace, with_pair};
 
 #[derive(Clone)]
 pub(crate) enum AnyEngine {

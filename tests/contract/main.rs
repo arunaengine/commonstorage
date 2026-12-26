@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Runs the contract of the README against every adapter this build has.
+//! Runs the rules of `CONTRACT.md` against every adapter this build has.
 
+#![recursion_limit = "256"]
 #![cfg_attr(not(any(feature = "fjall", feature = "sqlite")), allow(dead_code))]
 
+mod close;
 mod conflicts;
 mod durability;
 mod failures;
 mod groups;
+mod joined;
 mod keyspaces;
 mod order;
+mod reads;
 mod snapshots;
 mod support;
 
@@ -95,6 +99,7 @@ contract! {
         conflicts::absent_read_conflicts,
         conflicts::small_reads_conflict,
         conflicts::first_transaction_conflicts,
+        conflicts::many_reads_conflict,
         conflicts::range_read_conflicts,
         conflicts::unread_part_conflicts,
         conflicts::blind_writes_pass,
@@ -108,6 +113,10 @@ contract! {
         conflicts::counter_loses_nothing,
         conflicts::write_skew_fails,
         conflicts::transactions_turned_off,
+        reads::many_match_single,
+        reads::finished_commits_seen,
+        reads::open_states_stay,
+        reads::hundreds_stay_open,
         groups::waiting_share_sync,
         groups::quick_commits_pass,
         groups::groups_keep_order,
@@ -118,10 +127,26 @@ contract! {
         groups::panic_frees_waiters,
         groups::panic_before_turn,
         groups::sums_never_change,
+        joined::counters_add_up,
+        joined::empty_members_prepared,
+        joined::refused_leave_nothing,
+        joined::view_shows_earlier,
+        joined::late_reads_conflict,
+        joined::kept_members_checked,
+        joined::wrong_members_fail,
+        joined::members_share_commit,
+        joined::strongest_durability_counts,
+        joined::full_disk_undone,
+        joined::unknown_outcome_shared,
+        joined::joined_causes_conflicts,
+        joined::nothing_comes_between,
+        joined::counters_beside_commits,
+        joined::joined_matches_single,
         failures::failed_commit_refuses,
         failures::failed_sync_refuses,
         failures::invalid_rows_fail,
         failures::conflict_refuses_nothing,
+        close::closed_handles_fail,
     ],
     durable: [
         durability::rows_survive_reopen,
@@ -131,6 +156,11 @@ contract! {
         durability::sequence_can_start,
         durability::idle_sync_skipped,
         durability::torn_log_prefix,
+        joined::torn_joined_whole,
+        close::close_frees_folder,
+        close::close_beside_work,
+        close::close_awaits_commit,
+        close::refused_can_close,
         failures::second_open_locked,
         failures::range_holds_folder,
         failures::reopen_accepts_writes,

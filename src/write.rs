@@ -8,7 +8,7 @@ use byteview::ByteView;
 use crate::config::Durability;
 use crate::database::Shared;
 use crate::engine::{
-    AnyBatch, AnyKeyspace, AnyTransaction, Reader, Writer, each_engine, with_keyspace,
+    AnyBatch, AnyKeyspace, AnyTransaction, Reader, Writer, each_engine, with_keyspace, with_pair,
 };
 use crate::error::{Error, ErrorKind, Result};
 use crate::keyspace::Keyspace;
@@ -93,6 +93,7 @@ impl WriteBatch {
 
     /// Applies all writes. An empty batch succeeds without a sync.
     pub fn commit(self) -> Result<()> {
+        self.database.check_open()?;
         let writes = self.writes?;
         if self.len == 0 {
             return Ok(());
@@ -109,6 +110,7 @@ pub struct WriteTransaction {
     database: Arc<Shared>,
     inner: AnyTransaction,
     writes: usize,
+    write_bytes: usize,
     /// The first write that breaks the contract, reported by the commit.
     invalid: Option<Error>,
     durability: Durability,
@@ -120,6 +122,7 @@ impl WriteTransaction {
             database,
             inner,
             writes: 0,
+            write_bytes: 0,
             invalid: None,
             durability: Durability::Buffer,
         }
@@ -137,6 +140,11 @@ impl WriteTransaction {
     pub fn durability(mut self, durability: Durability) -> Self {
         self.durability = durability;
         self
+    }
+
+    /// Bytes of all keys and values written so far, to decide how many to commit together.
+    pub fn write_bytes(&self) -> usize {
+        self.write_bytes
     }
 
     #[inline]
@@ -157,6 +165,7 @@ impl WriteTransaction {
     #[inline]
     fn write(&mut self, keyspace: &Keyspace, key: ByteView, value: Option<ByteView>) {
         self.writes += 1;
+        self.write_bytes += key.len() + value.as_ref().map_or(0, |value| value.len());
         if let Err(error) = check_row(&key, value.as_ref()) {
             self.invalid = Some(error);
             return;
@@ -177,6 +186,7 @@ impl WriteTransaction {
 
     /// Applies all writes, or fails with [`crate::ErrorKind::Conflict`] and changes nothing.
     pub fn commit(self) -> Result<()> {
+        self.database.check_open()?;
         if let Some(error) = self.invalid {
             return Err(error);
         }
@@ -186,6 +196,46 @@ impl WriteTransaction {
         each_engine!(
             AnyTransaction, self.inner,
             transaction => transaction.commit(self.durability, &self.database)
+        )
+    }
+
+    /// Fails if it cannot commit right after `earlier`, with which it shares a commit.
+    pub(crate) fn check_joined(&mut self, earlier: &Self) -> Result<()> {
+        if self.owner() != earlier.owner() {
+            return Err(Error::foreign());
+        }
+        if let Some(error) = &self.invalid {
+            return Err(error.clone());
+        }
+        // Another try helps after a conflict, but not once writes are refused.
+        self.database.check_refused()?;
+        with_pair!(
+            (AnyTransaction, &mut self.inner), (AnyTransaction, &earlier.inner),
+            (own, earlier) => own.check_joined(earlier),
+            Err(Error::foreign())
+        )
+    }
+
+    /// Takes over what `later` writes, so that both become one commit.
+    pub(crate) fn append(&mut self, later: Self) {
+        self.writes += later.writes;
+        self.write_bytes += later.write_bytes;
+        self.durability = self.durability.max(later.durability);
+        with_pair!(
+            (AnyTransaction, &mut self.inner), (AnyTransaction, later.inner),
+            (own, later) => own.append(later),
+            ()
+        );
+    }
+
+    /// Commits for the caller that keeps all others out.
+    pub(crate) fn commit_joined(self) -> Result<()> {
+        if self.writes == 0 {
+            return Ok(());
+        }
+        each_engine!(
+            AnyTransaction, self.inner,
+            transaction => transaction.commit_joined(self.durability, &self.database)
         )
     }
 

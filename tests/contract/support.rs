@@ -96,6 +96,14 @@ pub fn copy_folder(from: &Path, to: &Path) {
     }
 }
 
+/// The files below `folder` that this process has open, as far as the system tells.
+pub fn open_files(folder: &Path) -> Vec<String> {
+    let open = std::fs::read_dir("/proc/self/fd").into_iter().flatten();
+    let open = open.filter_map(|file| std::fs::read_link(file.ok()?.path()).ok());
+    let open = open.filter(|file| file.starts_with(folder));
+    open.map(|file| file.display().to_string()).collect()
+}
+
 /// Every file below `folder` in path order.
 pub fn files(folder: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
