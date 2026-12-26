@@ -929,6 +929,39 @@ fn long_snapshot_tolerated() {
     assert_shows(&last, &table, 999_u32);
 }
 
+/// The log starts again although a third of its limit is written during each copy, as on a disk
+/// whose syncs take seconds.
+#[test]
+fn slow_copies_suffice() {
+    /// Writes a third of the limit whenever this thread has copied the log.
+    fn overtake(adapter: &Arc<Sqlite>, table: &SqliteTable) {
+        let (writer, rows) = (Arc::clone(adapter), table.clone());
+        let hook = move || {
+            put(&writer, &rows, 0, vec![3; LIMIT as usize / 3]).unwrap();
+            overtake(&writer, &rows);
+        };
+        PAUSE.set(Some(("copied", Box::new(hook))));
+    }
+    let place = Place::new();
+    let adapter = Arc::new(place.adapter());
+    let table = table(&adapter);
+    // The copies are made here and not by the thread of the log.
+    adapter.0.journal.stop();
+    overtake(&adapter, &table);
+    let mut lengths = Vec::new();
+    for _ in 0..30 {
+        // As beside a commit that is written during the copy, the log cannot start again then.
+        let reader = adapter.snapshot().unwrap();
+        adapter.0.journal.copy().unwrap();
+        drop(reader);
+        put(&adapter, &table, 1, vec![4; 100]).unwrap();
+        lengths.push(adapter.0.journal.writer().unwrap().frames().unwrap());
+    }
+    PAUSE.set(None);
+    let restarts = lengths.windows(2).filter(|pair| pair[1] < pair[0]);
+    assert!(restarts.count() > 2, "{lengths:?}");
+}
+
 /// The file of a long log that has started again is cut in steps while commits go on. None of them
 /// is lost, also not by a crash.
 #[test]

@@ -197,9 +197,12 @@ impl Journal {
     pub(crate) fn copy(&self) -> Result<()> {
         let (mut frames, mut copied) = self.copy_once()?;
         let full = frames >= self.limit;
+        // On a slow disk more than that is written during each copy. So the more often a log has
+        // passed its limit, the more may be left, or it would never start again.
         let is_short = |copied| {
             let written = lock(&self.work).frames;
-            written.saturating_sub(copied) < REST_FRAMES.min(self.limit / 4)
+            let rest = REST_FRAMES.min(self.limit / 4);
+            written.saturating_sub(copied) < rest.saturating_mul((written / self.limit).max(1))
         };
         for _ in 1..PASSES {
             if !full || copied < frames || is_short(copied) {
