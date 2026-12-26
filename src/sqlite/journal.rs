@@ -118,7 +118,8 @@ impl Work {
             return Duration::ZERO;
         }
         let slowed = Duration::from_secs_f64(2.0 * self.owed / self.pace).min(MOST_SLOWED);
-        self.owed -= slowed.as_secs_f64() * self.pace / 2.0;
+        // The wait is a whole number of nanoseconds, so it can pay for a little more.
+        self.owed = (self.owed - slowed.as_secs_f64() * self.pace / 2.0).max(0.0);
         slowed
     }
 }
@@ -604,5 +605,10 @@ mod tests {
         work.note_copy(100_010, Duration::from_secs(100), LIMIT);
         work.owed = 50.0;
         assert_eq!(work.pay(LIMIT), Duration::from_millis(100));
+        // A wait that is rounded up leaves no debt below zero.
+        work.note_copy(103_010, Duration::from_secs(1), LIMIT);
+        (work.frames, work.owed) = (103_011, 1.0);
+        assert_eq!(work.pay(LIMIT), Duration::from_nanos(666_667));
+        assert_eq!(work.pay(LIMIT), Duration::ZERO);
     }
 }
