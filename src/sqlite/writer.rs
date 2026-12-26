@@ -7,7 +7,7 @@ use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, Instant};
 
 use rusqlite::wal::CheckpointMode;
-use rusqlite::{Connection, DEFAULT_NAME};
+use rusqlite::{Connection, MAIN_DB};
 
 use crate::changes::{Writes, key_hash};
 use crate::config::Durability;
@@ -447,7 +447,7 @@ impl<'a> WriterTurn<'a> {
     /// The frames of the log after the last commit.
     pub(crate) fn frames(&self) -> Result<u32> {
         let connection = &self.writer.connection;
-        let length = connection.wal_checkpoint_v2(DEFAULT_NAME, CheckpointMode::NOOP);
+        let length = connection.wal_checkpoint_v2(Some(MAIN_DB), CheckpointMode::NOOP);
         let (frames, _) = length.map_err(named_error)?;
         u32::try_from(frames).map_err(|error| Error::new(ErrorKind::Io, error))
     }

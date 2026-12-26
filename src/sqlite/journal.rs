@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::config::DbConfig;
 use rusqlite::wal::CheckpointMode;
-use rusqlite::{Connection, DEFAULT_NAME, ErrorCode};
+use rusqlite::{Connection, ErrorCode, MAIN_DB};
 
 use crate::config::Durability;
 use crate::error::{Error, ErrorKind, Result};
@@ -372,7 +372,7 @@ impl Journal {
     fn checkpoint(&self, copier: &Connection) -> Result<(u32, u32)> {
         self.check()?;
         let count = |frames| u32::try_from(frames).unwrap_or(0);
-        match copier.wal_checkpoint_v2(DEFAULT_NAME, CheckpointMode::PASSIVE) {
+        match copier.wal_checkpoint_v2(Some(MAIN_DB), CheckpointMode::PASSIVE) {
             Ok((frames, copied)) => Ok((count(frames), count(copied))),
             // After a failed sync the next one may succeed although the log has a hole.
             Err(error) if error.sqlite_error_code() == Some(ErrorCode::SystemIoFailure) => {
@@ -565,7 +565,7 @@ impl Journal {
         }
         #[cfg(test)]
         crate::gate::pause("copying last");
-        let copied = writer.wal_checkpoint_v2(DEFAULT_NAME, CheckpointMode::FULL);
+        let copied = writer.wal_checkpoint_v2(Some(MAIN_DB), CheckpointMode::FULL);
         copied
             .map(drop)
             .map_err(|error| self.fail(named_error(error)))
