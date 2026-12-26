@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![doc = include_str!("../README.md")]
 #![deny(unsafe_code)]
+// The proofs that the values of a database may cross threads exceed the default limit.
+#![recursion_limit = "256"]
 
 #[cfg(feature = "tools")]
 pub mod backup;

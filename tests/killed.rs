@@ -2,6 +2,7 @@
 //! Kills a process that writes as fast as it can, again and again, and compares what is left with
 //! what it had confirmed. The process is this test program, started for one ignored test.
 
+#![recursion_limit = "256"]
 #![cfg(any(feature = "fjall", feature = "sqlite"))]
 
 use std::collections::BTreeMap;

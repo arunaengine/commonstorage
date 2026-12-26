@@ -8,6 +8,8 @@
 //! `CACHE` and `JOURNAL` set these limits in megabytes, `WORKERS` the threads of Fjall, and
 //! `SMALL_ROWS=1` gives that hint. With `PLACE` a database stays there, and the next run goes on.
 
+#![recursion_limit = "256"]
+
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};

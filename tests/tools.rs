@@ -2,6 +2,8 @@
 //! Backups, moves and exports of whole databases, for every durable database of this build and
 //! from each to each.
 
+#![recursion_limit = "256"]
+
 use std::path::Path;
 
 use commonstorage::backup::{

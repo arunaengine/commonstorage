@@ -6,6 +6,8 @@
 //! so many rows of each keyspace, and `KEYSPACES` says how many share the rows. With `TURNS=1` each round waits for a line on the input and
 //! prints its result, so that two versions can take turns.
 
+#![recursion_limit = "256"]
+
 use std::collections::VecDeque;
 use std::hint::black_box;
 use std::ops::Bound;
