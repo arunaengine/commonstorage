@@ -197,17 +197,16 @@ impl Journal {
     pub(crate) fn copy(&self) -> Result<()> {
         let (mut frames, mut copied) = self.copy_once()?;
         let full = frames >= self.limit;
-        // On a slow disk more than that is written during each copy. So the more often a log has
-        // passed its limit, the more may be left, or it would never start again.
-        let is_short = |copied| {
-            let written = lock(&self.work).frames;
-            let rest = REST_FRAMES.min(self.limit / 4);
-            written.saturating_sub(copied) < rest.saturating_mul((written / self.limit).max(1))
-        };
+        let left = |copied| lock(&self.work).frames.saturating_sub(copied);
+        let rest = REST_FRAMES.min(self.limit / 4);
+        let mut before = u32::MAX;
         for _ in 1..PASSES {
-            if !full || copied < frames || is_short(copied) {
+            let now = left(copied);
+            // On a slow disk a further copy leaves as much again, and readers get old meanwhile.
+            if !full || copied < frames || now < rest || now >= before {
                 break;
             }
+            before = now;
             (frames, copied) = self.copy_once()?;
         }
         // Without a snapshot in the way it has copied all frames that it has found. Those that show
@@ -216,7 +215,10 @@ impl Journal {
         let oldest = self.readers.oldest().filter(|_| full && hindered);
         let held = oldest.filter(|oldest| *oldest < self.recent.begun());
         self.held.store(held.unwrap_or(0), Ordering::Release);
-        let ready = full && !hindered && is_short(copied);
+        // The more often a log has passed its limit, the more may be left. Otherwise it would never
+        // start again on a disk where more than the rest is written during each copy.
+        let short = left(copied) < rest.saturating_mul((frames / self.limit).max(1));
+        let ready = full && !hindered && short;
         self.ready.store(ready, Ordering::Release);
         Ok(())
     }
