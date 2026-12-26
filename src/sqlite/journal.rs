@@ -301,10 +301,17 @@ impl Journal {
         if !self.ready.load(Ordering::Acquire) || self.oldest_reader().is_some_and(is_older) {
             return;
         }
+        // A copy may tell that it has ended after an earlier commit has started the log again.
+        if lock(&self.work).frames < self.limit {
+            self.ready.store(false, Ordering::Release);
+            return;
+        }
         // While the thread copies the log, a later commit has less to do.
         let Ok(copier) = self.copier.try_lock() else {
             return;
         };
+        #[cfg(test)]
+        crate::gate::pause("starting");
         // A try syncs files, so there is one after each copy at most.
         self.ready.store(false, Ordering::Release);
         self.readers.keep_clear(true);

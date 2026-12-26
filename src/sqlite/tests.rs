@@ -1023,6 +1023,30 @@ fn ending_reader_awaited() {
     assert!(frames() < before, "{} after {before} frames", frames());
 }
 
+/// A copy that ends after a commit has started the log again does not let the next commit do so once
+/// more, which would sync the files for nothing.
+#[test]
+fn restarts_only_once() {
+    let place = Place::new();
+    let adapter = Arc::new(place.adapter());
+    let table = table(&adapter);
+    adapter.0.journal.stop();
+    for number in 0..5 {
+        put(&adapter, &table, number, vec![1; LIMIT as usize / 4]).unwrap();
+    }
+    adapter.0.journal.copy().unwrap();
+    let (writer, rows) = (Arc::clone(&adapter), table.clone());
+    let hook = move || put(&writer, &rows, 9, vec![2; 100]).unwrap();
+    PAUSE.set(Some(("copied", Box::new(hook))));
+    adapter.0.journal.copy().unwrap();
+    assert!(PAUSE.take().is_none(), "nothing was written meanwhile");
+    let frames = adapter.0.journal.writer().unwrap().frames().unwrap();
+    assert!(frames < 100, "the log has {frames} frames");
+    PAUSE.set(Some(("starting", Box::new(|| panic!("started once more")))));
+    put(&adapter, &table, 9, vec![3; 100]).unwrap();
+    PAUSE.set(None);
+}
+
 /// The file of a long log that has started again is cut in steps while commits go on. None of them
 /// is lost, also not by a crash.
 #[test]
