@@ -136,7 +136,8 @@ folder can be opened again, also in this process and while old clones, keyspaces
 alive. They do no harm to the new database.
 
 - It waits for a commit that runs, which ends with its own outcome, and for the turn of those that came before it. A
-  commit that comes later or still waits then fails with `Closed` and has changed nothing.
+  commit that comes later or still waits then fails with `Closed` and has changed nothing, unless it was written
+  together with one of those before: then it succeeds.
 - Then it syncs all commits, stops the threads of the database and closes its files.
 - A read of a single row or of many keys that runs meanwhile is finished, and so is upkeep, which can take a while. A
   range gives the rows that it has read already and then the error `Closed` once. Values that were given out stay valid.
