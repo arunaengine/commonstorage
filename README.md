@@ -186,8 +186,8 @@ alive. They do no harm to the new database.
 - Rows are moved once no open snapshot is older than they are, or when memory is full. Until then every reader can go on to a
   later state of the file, and a log that has reached `journal_bytes` starts again from its beginning.
 - Commits do not wait for snapshots. One that stays open while four layers fill up costs disk space and not time. The log
-  grows until it ends. If the disk is too slow for all that is written, a log of three times its limit slows down commits
-  by up to 80 milliseconds each.
+  grows until it ends, and as long as the next such snapshot always begins before the last one ends. If the disk is too
+  slow for all that is written, a log of three times its limit slows down commits by up to 80 milliseconds each.
 
 ## Known faults of Fjall 3.1.13
 
